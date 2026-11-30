@@ -1,19 +1,26 @@
 diff --git a/node_modules/whatsapp-web.js/src/Client.js b/node_modules/whatsapp-web.js/src/Client.js
-index 62de5395407..fd8e316b768 100644
+index 62de5395407..4a82d159e12 100644
 --- a/node_modules/whatsapp-web.js/src/Client.js
 +++ b/node_modules/whatsapp-web.js/src/Client.js
-@@ -138,8 +138,8 @@ class Client extends EventEmitter {
+@@ -138,8 +138,15 @@ class Client extends EventEmitter {
  
              const needAuthHandle = await this.pupPage.waitForFunction(
                  () => {
 -                    const state =
 -                        window.require?.('WAWebSocketModel')?.Socket?.state;
-+                    const state = window.require('WAWebBackendEventBus')
-+                        .BackendEventBus.socketState;
++                    let state = null;
++                    try {
++                        state = window.require?.('WAWebSocketModel')?.Socket?.state;
++                    } catch {}
++                    if (!state) {
++                        try {
++                            state = window.require?.('WAWebBackendEventBus')?.BackendEventBus?.socketState;
++                        } catch {}
++                    }
                      if (
                          !state ||
                          state === 'OPENING' ||
-@@ -260,8 +260,8 @@ class Client extends EventEmitter {
+@@ -260,8 +267,8 @@ class Client extends EventEmitter {
  
                          // Remove QR listener once authentication succeeds
                          window
@@ -24,7 +31,7 @@ index 62de5395407..fd8e316b768 100644
                                  window
                                      .require('WAWebConnModel')
                                      .Conn.off('change:ref', onRefChange);
-@@ -388,24 +388,9 @@ class Client extends EventEmitter {
+@@ -388,24 +395,9 @@ class Client extends EventEmitter {
                  },
              );
              await this.pupPage.evaluate(() => {
@@ -50,7 +57,7 @@ index 62de5395407..fd8e316b768 100644
                      [
                          Cmd,
                          'offline_progress_update_from_bridge',
-@@ -432,6 +417,45 @@ class Client extends EventEmitter {
+@@ -432,6 +424,45 @@ class Client extends EventEmitter {
                          },
                      ],
                  ];
@@ -96,7 +103,7 @@ index 62de5395407..fd8e316b768 100644
  
                  // Clean up old listeners to prevent accumulation on re-inject
                  if (window._wwjsListeners) {
-@@ -602,8 +626,8 @@ class Client extends EventEmitter {
+@@ -602,8 +633,8 @@ class Client extends EventEmitter {
                      clearInterval(window.codeInterval); // remove existing interval
                  }
                  window.codeInterval = setInterval(async () => {
@@ -107,7 +114,7 @@ index 62de5395407..fd8e316b768 100644
                      if (state != 'UNPAIRED' && state != 'UNPAIRED_IDLE') {
                          clearInterval(window.codeInterval);
                          return;
-@@ -1350,7 +1374,9 @@ class Client extends EventEmitter {
+@@ -1350,7 +1381,9 @@ class Client extends EventEmitter {
       */
      async logout() {
          await this.pupPage.evaluate(() => {
@@ -118,25 +125,40 @@ index 62de5395407..fd8e316b768 100644
          });
          await this.pupBrowser.close();
  
-@@ -2036,6 +2062,9 @@ class Client extends EventEmitter {
+@@ -2036,6 +2069,15 @@ class Client extends EventEmitter {
       */
      async getState() {
          return await this.pupPage.evaluate(() => {
 -            return window.require('WAWebSocketModel').Socket.state ?? null;
-+            return (
-+                window.require('WAWebBackendEventBus').BackendEventBus
-+                    .socketState ?? null
-+            );
++            try {
++                const s = window.require?.('WAWebSocketModel')?.Socket?.state;
++                if (s) return s;
++            } catch {}
++            try {
++                return (
++                    window.require?.('WAWebBackendEventBus')?.BackendEventBus
++                        ?.socketState ?? null
++                );
++            } catch {
++                return null;
++            }
          });
      }
-@@ -2264,7 +2293,9 @@ class Client extends EventEmitter {
+@@ -2264,7 +2306,15 @@ class Client extends EventEmitter {
       */
      async resetState() {
          await this.pupPage.evaluate(() => {
 -            window.require('WAWebSocketModel').Socket.reconnect();
++            try {
++                const sock = window.require?.('WAWebSocketModel')?.Socket;
++                if (typeof sock?.reconnect === 'function') {
++                    sock.reconnect();
++                    return;
++                }
++            } catch {}
 +            window
-+                .require('WAWebBackendEventBus')
-+                .BackendEventBus.triggerReconnectSocket();
++                .require?.('WAWebBackendEventBus')
++                ?.BackendEventBus?.triggerReconnectSocket?.();
          });
      }
  

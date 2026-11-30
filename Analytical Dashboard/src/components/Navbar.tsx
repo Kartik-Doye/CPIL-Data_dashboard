@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
+import { io } from 'socket.io-client';
 import { Flame, RefreshCw, Download, CheckCircle, AlertTriangle, Sun, Moon, PanelLeft, Database, Upload } from 'lucide-react';
 import { ExecutiveTelemetry, DatabaseDiagnostics } from '../types';
 import { getDbConnectionHealth } from '../engine/dbHealth';
@@ -35,6 +36,34 @@ export const Navbar: React.FC<NavbarProps> = ({
   dbDiagnostics,
 }) => {
   const health = getDbConnectionHealth(dbDiagnostics || data?.db_diagnostics, loading);
+  const [waConnected, setWaConnected] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const checkWa = () => {
+      fetch('/api/whatsapp/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((s) => {
+          if (active && s) setWaConnected(Boolean(s.connected));
+        })
+        .catch(() => {});
+    };
+    checkWa();
+
+    // Subscribe to real-time Socket.IO status updates instead of aggressive HTTP polling
+    const socket = io({ path: '/socket.io' });
+    socket.on('status-update', (latestStatus: string) => {
+      if (active) setWaConnected(latestStatus === 'Ready');
+    });
+
+    // Low-frequency fallback sync (every 2 minutes) only in case tab slept
+    const timer = setInterval(checkWa, 120_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      socket.disconnect();
+    };
+  }, []);
 
   return (
     <header className="sticky top-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 transition-colors">
@@ -159,13 +188,30 @@ export const Navbar: React.FC<NavbarProps> = ({
           {onOpenWhatsApp && (
             <button
               onClick={onOpenWhatsApp}
-              className="flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-colors shadow-xs cursor-pointer bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-300 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 dark:text-emerald-300 dark:border-emerald-800"
-              title="Open WhatsApp Automation Center & Delivery Logs"
+              className={`flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-colors shadow-xs cursor-pointer ${
+                waConnected === false
+                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-400 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 dark:text-amber-300 dark:border-amber-600'
+                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-300 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 dark:text-emerald-300 dark:border-emerald-800'
+              }`}
+              title={
+                waConnected === false
+                  ? 'WhatsApp requires QR pairing — click to scan QR code'
+                  : 'WhatsApp Connected & Ready — click to view Automation Center & Logs'
+              }
             >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  waConnected === true
+                    ? 'bg-emerald-500'
+                    : waConnected === false
+                      ? 'bg-amber-500 animate-ping'
+                      : 'bg-slate-400'
+                }`}
+              />
               <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
                 <path d="M12.031 6.172c-3.181 0-5.767 2.586-5.768 5.766-.001 1.298.38 2.27 1.019 3.287l-.711 2.598 2.664-.698c.97.534 1.769.813 2.796.813h.005c3.18 0 5.767-2.586 5.768-5.766 0-3.18-2.587-5.767-5.77-5.771zm3.392 8.244c-.144.405-.837.774-1.17.824-.312.045-.634.072-1.802-.411-.979-.406-1.636-1.393-1.685-1.458-.048-.065-.399-.533-.399-1.018 0-.485.253-.724.343-.823.09-.099.196-.124.262-.124.066 0 .132.001.19.004.061.003.143-.023.223.17.082.198.28.684.305.733.025.049.041.107.008.172-.033.065-.05.105-.099.163-.049.058-.103.13-.147.175-.049.049-.1.102-.043.2.057.098.256.422.548.683.376.335.693.438.791.488.098.049.156.041.214-.025.058-.066.246-.288.312-.386.066-.099.132-.082.222-.049.09.033.57.269.668.318.098.049.164.074.188.115.024.041.024.239-.12.644z" />
               </svg>
-              <span className="hidden sm:inline">WhatsApp</span>
+              <span className="hidden sm:inline">{waConnected === false ? 'Scan QR' : 'WhatsApp'}</span>
             </button>
           )}
 

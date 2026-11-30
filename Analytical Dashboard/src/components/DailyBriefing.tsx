@@ -21,9 +21,10 @@ import { buildExecutiveWhatsAppMessage } from '../engine/whatsappBriefing.js';
 
 interface DailyBriefingProps {
   data: ExecutiveTelemetry;
+  onOpenWhatsApp?: () => void;
 }
 
-export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
+export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data, onOpenWhatsApp }) => {
   const [copied, setCopied] = useState(false);
   const [emailSending, setEmailSending] = useState(false);
   const [emailStatus, setEmailStatus] = useState<{ message: string; success: boolean } | null>(null);
@@ -33,9 +34,58 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
   const [emailConfigured, setEmailConfigured] = useState<boolean>(false);
   const [senderEmailDraft, setSenderEmailDraft] = useState('');
   const [recipientEmailsDraft, setRecipientEmailsDraft] = useState('');
+  const [ccEmailsDraft, setCcEmailsDraft] = useState('');
+  const [ccCount, setCcCount] = useState<number>(0);
   const [appPasswordDraft, setAppPasswordDraft] = useState('');
   const [hasSavedAppPassword, setHasSavedAppPassword] = useState(false);
   const [emailConfigSaving, setEmailConfigSaving] = useState(false);
+  const [weeklyEmailSending, setWeeklyEmailSending] = useState(false);
+  const [weeklyWaSending, setWeeklyWaSending] = useState(false);
+  const [weeklyDigestStatus, setWeeklyDigestStatus] = useState<{ text: string; ok: boolean } | null>(null);
+
+  const handleSendWeeklyEmail = async () => {
+    setWeeklyEmailSending(true);
+    setWeeklyDigestStatus(null);
+    try {
+      const res = await fetch('/api/weekly-digest/send-email', {
+        method: 'POST',
+        headers: { 'x-go-gas-email-request': 'authorized-client' },
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Weekly email failed.');
+      setWeeklyDigestStatus({ text: json.message, ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setWeeklyDigestStatus({ text: msg, ok: false });
+      if (/not connected|Scan QR/i.test(msg)) {
+        onOpenWhatsApp?.();
+      }
+    } finally {
+      setWeeklyEmailSending(false);
+    }
+  };
+
+  const handleSendWeeklyWhatsApp = async () => {
+    setWeeklyWaSending(true);
+    setWeeklyDigestStatus(null);
+    try {
+      const res = await fetch('/api/weekly-digest/send-whatsapp', {
+        method: 'POST',
+        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Weekly WhatsApp failed.');
+      setWeeklyDigestStatus({ text: json.message, ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setWeeklyDigestStatus({ text: msg, ok: false });
+      if (/not connected|Scan QR/i.test(msg)) {
+        onOpenWhatsApp?.();
+      }
+    } finally {
+      setWeeklyWaSending(false);
+    }
+  };
 
   useEffect(() => {
     fetch('/api/email/status')
@@ -45,6 +95,8 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
         setEmailConfigured(Boolean(info.configured));
         if (info.senderEmail) setSenderEmailDraft(info.senderEmail);
         if (info.recipientEmails) setRecipientEmailsDraft(info.recipientEmails);
+        if (typeof info.ccEmails === 'string') setCcEmailsDraft(info.ccEmails);
+        setCcCount(Number(info.ccCount) || 0);
         setHasSavedAppPassword(Boolean(info.hasPassword));
       })
       .catch(() => { });
@@ -64,6 +116,7 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
         body: JSON.stringify({
           senderEmail: senderEmailDraft,
           recipientEmails: recipientEmailsDraft,
+          ccEmails: ccEmailsDraft,
           appPassword: appPasswordDraft || undefined,
         }),
       });
@@ -71,9 +124,19 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
       if (!res.ok) throw new Error(payload.error || 'Failed to save email settings.');
       setEmailConfigured(Boolean(payload.configured));
       setHasSavedAppPassword(Boolean(payload.hasPassword));
+      if (typeof payload.ccEmails === 'string') setCcEmailsDraft(payload.ccEmails);
+      setCcCount(Number(payload.ccCount) || 0);
       setAppPasswordDraft('');
-      setEmailStatus({ message: 'Email schedule & SMTP configuration saved (02:15 PM & 06:30 PM Daily active).', success: true });
-      setShowEmailSettings(false);
+      const ccNote = payload.ccCount > 0 ? ` (${payload.ccCount} CC)` : '';
+      setEmailStatus({
+        message: payload.configured
+          ? `Email SMTP & recipients${ccNote} saved (02:15 PM & 06:30 PM Daily active).`
+          : `Recipients${ccNote} saved. Enter your 16-character Gmail App Password to activate automated sending.`,
+        success: Boolean(payload.configured),
+      });
+      if (payload.configured) {
+        setShowEmailSettings(false);
+      }
     } catch (err) {
       setEmailStatus({ message: err instanceof Error ? err.message : String(err), success: false });
     } finally {
@@ -149,6 +212,9 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setWhatsAppStatus({ message: `WhatsApp not sent: ${message}`, success: false });
+      if (/not connected|Scan QR/i.test(message)) {
+        onOpenWhatsApp?.();
+      }
     } finally {
       setWhatsAppSending(false);
     }
@@ -227,14 +293,20 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
               <button
                 type="button"
                 onClick={() => setShowEmailSettings((v) => !v)}
-                title="Configure Gmail SMTP sender, App Password, and recipients for 02:15 PM & 06:30 PM automated Excel workbook emails"
+                title="Configure Gmail SMTP sender, App Password, To recipients, and CC addresses for 02:15 PM & 06:30 PM automated Excel workbook emails"
                 className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${emailConfigured
                   ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
                   : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800'
                   }`}
               >
                 <Settings className="w-3.5 h-3.5" />
-                <span>{emailConfigured ? 'Email Active' : 'Setup Email'}</span>
+                <span>
+                  {emailConfigured
+                    ? `Email Active${ccCount > 0 ? ` (${ccCount} CC)` : ''}`
+                    : senderEmailDraft && !hasSavedAppPassword
+                      ? 'Add Gmail App Password'
+                      : 'Setup Email'}
+                </span>
               </button>
             </div>
 
@@ -264,54 +336,165 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data }) => {
         </div>
 
         {showEmailSettings && (
-          <form onSubmit={handleSaveEmailConfig} className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <label className="space-y-1">
-              <span className="font-semibold text-slate-700 dark:text-slate-300 block">Sender Gmail Address</span>
-              <input
-                type="email"
-                required
-                placeholder="desk@gogas.com"
-                value={senderEmailDraft}
-                onChange={(e) => setSenderEmailDraft(e.target.value)}
-                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="font-semibold text-slate-700 dark:text-slate-300 block">
-                Gmail App Password {hasSavedAppPassword ? '(Saved • enter to replace)' : '(16-char)'}
-              </span>
-              <input
-                type="password"
-                required={!hasSavedAppPassword}
-                placeholder={hasSavedAppPassword ? '••••••••••••••••' : 'xxxx xxxx xxxx xxxx'}
-                value={appPasswordDraft}
-                onChange={(e) => setAppPasswordDraft(e.target.value)}
-                className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="font-semibold text-slate-700 dark:text-slate-300 block">Recipient Emails (comma-separated)</span>
-              <div className="flex gap-2">
+          <form onSubmit={handleSaveEmailConfig} className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+            {!hasSavedAppPassword && (
+              <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-[11px]">
+                <strong>Action needed:</strong> Enter a 16-character Gmail App Password below so the 02:15 PM &amp; 06:30 PM automated Email cron moves from standby to active.
+              </div>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+              <label className="space-y-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-300 block">Sender Gmail Address</span>
+                <input
+                  type="email"
+                  required
+                  placeholder="desk@gogas.com"
+                  value={senderEmailDraft}
+                  onChange={(e) => setSenderEmailDraft(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-300 block">
+                  Gmail App Password {hasSavedAppPassword ? '(Saved • enter to replace)' : '(16-char required)'}
+                </span>
+                <input
+                  type="password"
+                  required={!hasSavedAppPassword}
+                  placeholder={hasSavedAppPassword ? '••••••••••••••••' : 'xxxx xxxx xxxx xxxx'}
+                  value={appPasswordDraft}
+                  onChange={(e) => setAppPasswordDraft(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-300 block">To Recipients (comma-separated)</span>
                 <input
                   type="text"
                   required
                   placeholder="cmd@gogas.com, md@gogas.com"
                   value={recipientEmailsDraft}
                   onChange={(e) => setRecipientEmailsDraft(e.target.value)}
-                  className="min-w-0 flex-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
                 />
-                <button
-                  type="submit"
-                  disabled={emailConfigSaving}
-                  className="px-3.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-white font-semibold cursor-pointer shrink-0"
-                >
-                  {emailConfigSaving ? 'Saving...' : 'Save'}
-                </button>
-              </div>
-            </label>
+              </label>
+              <label className="space-y-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-300 block">CC Emails (optional, comma-separated)</span>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="ops@gogas.com, statehead@gogas.com"
+                    value={ccEmailsDraft}
+                    onChange={(e) => setCcEmailsDraft(e.target.value)}
+                    className="min-w-0 flex-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={emailConfigSaving}
+                    className="px-3.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-white font-semibold cursor-pointer shrink-0"
+                  >
+                    {emailConfigSaving ? 'Saving...' : 'Save'}
+                  </button>
+                </div>
+              </label>
+            </div>
           </form>
         )}
       </div>
+
+      {/* Weekly Executive Board Digest (This 7d vs Prior 7d + Auto Monday 09:00 AM IST) */}
+      {data.weekly_digest && (
+        <div className="bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-500/30 rounded-xl p-5 shadow-xs space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Weekly Executive Board Digest ({data.weekly_digest.this_week_range})
+                </h3>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700">
+                  Auto-Sends Every Monday 09:00 AM IST
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Compares trailing 7-day volume, collections, digital %, MTD target pace, and chronic zero-sale SLA impact against {data.weekly_digest.prev_week_range}.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
+              <a
+                href={`/api/weekly-digest/xlsx?date=${encodeURIComponent(data.date)}`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white font-semibold transition-colors shadow-2xs"
+              >
+                <span>Download Weekly .xlsx</span>
+              </a>
+              <button
+                type="button"
+                onClick={handleSendWeeklyWhatsApp}
+                disabled={weeklyWaSending}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-500 text-white font-semibold transition-colors cursor-pointer shadow-2xs"
+              >
+                {weeklyWaSending && <LoaderCircle className="w-3.5 h-3.5 animate-spin" />}
+                <span>Send Weekly WhatsApp</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSendWeeklyEmail}
+                disabled={weeklyEmailSending}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:bg-slate-500 text-white font-semibold transition-colors cursor-pointer shadow-2xs"
+              >
+                {weeklyEmailSending && <LoaderCircle className="w-3.5 h-3.5 animate-spin" />}
+                <span>Email Weekly Pack (.xlsx + .pdf)</span>
+              </button>
+            </div>
+          </div>
+
+          {weeklyDigestStatus && (
+            <p className={`text-xs font-semibold ${weeklyDigestStatus.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+              {weeklyDigestStatus.text}
+            </p>
+          )}
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <span className="text-[10px] text-slate-500 block">7-Day Sales Volume</span>
+              <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+                {data.weekly_digest.this_7d_litres.toLocaleString('en-IN')} L
+              </span>
+              {data.weekly_digest.wow_litres_pct !== null && (
+                <span className={`block text-[11px] font-mono font-semibold ${data.weekly_digest.wow_litres_pct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                  {data.weekly_digest.wow_litres_pct >= 0 ? '+' : ''}{data.weekly_digest.wow_litres_pct}% vs Prior 7d
+                </span>
+              )}
+            </div>
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <span className="text-[10px] text-slate-500 block">7-Day Collections &amp; Digital</span>
+              <span className="text-sm font-bold font-mono text-emerald-600 dark:text-emerald-400">
+                ₹{(data.weekly_digest.this_7d_collection / 10_000_000).toFixed(2)} Cr
+              </span>
+              <span className="block text-[11px] font-mono text-slate-500">
+                Digital {data.weekly_digest.this_7d_digital_pct}% ({data.weekly_digest.digital_shift_pts >= 0 ? '+' : ''}{data.weekly_digest.digital_shift_pts} pts)
+              </span>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <span className="text-[10px] text-slate-500 block">MTD Pace &amp; EOM Landing</span>
+              <span className="text-sm font-bold font-mono text-indigo-600 dark:text-indigo-400">
+                {data.weekly_digest.mtd_achieved_pct}% MTD
+              </span>
+              <span className="block text-[11px] font-mono text-slate-500">
+                Projected EOM: {data.weekly_digest.projected_eom_pct}%
+              </span>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <span className="text-[10px] text-slate-500 block">Chronic Zero-Sale (&ge;3d)</span>
+              <span className="text-sm font-bold font-mono text-rose-600 dark:text-rose-400">
+                {data.weekly_digest.chronic_zero_count_3d_plus} Stations
+              </span>
+              <span className="block text-[11px] font-mono text-slate-500">
+                Est. Impact: ₹{(data.weekly_digest.chronic_lost_revenue_rs / 100_000).toFixed(1)} L
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Snapshot Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

@@ -21,7 +21,7 @@ function loadEnvFile(filePath: string) {
   }
 }
 
-loadEnvFile(path.join(__dirname, '.env'));
+// Single source of truth: project-root .env
 loadEnvFile(path.resolve(__dirname, '..', '.env'));
 
 const DB_HOST = process.env.DB_HOST || productConfig.database.host;
@@ -88,7 +88,7 @@ export async function processSaleFile(filePath: string, isDryRun = false) {
   }
 
   if (!DB_PASSWORD) {
-    logMessage(`[FAILED] BOT_LOADER_PASSWORD is not set in Manual Work/.env`);
+    logMessage(`[FAILED] BOT_LOADER_PASSWORD is not set in .env`);
     return false;
   }
 

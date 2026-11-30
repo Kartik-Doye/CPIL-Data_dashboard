@@ -2,7 +2,18 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { generateForecast, generateStateForecasts, PersistedForecastErrors } from './src/engine/forecasting.js';
+import {
+  generateForecast,
+  generateStateForecasts,
+  PersistedForecastErrors,
+  clearWalkForwardCache,
+} from './src/engine/forecasting.js';
+import {
+  ensureAndLoadHolidayCalendarExcel,
+  uploadHolidayCalendarBuffer,
+  getHolidayCalendarSummary,
+  HOLIDAY_EXCEL_PATH,
+} from './src/engine/festivalCalendar.js';
 import {
   runComprehensiveAnalysis,
   simulateWhatIf,
@@ -21,6 +32,7 @@ import { escapeCsvCell } from './src/engine/formatting.js';
 import { StationMonthlySales, StationRecord } from './src/types.js';
 import {
   sendExecutiveBriefing,
+  sendWeeklyExecutiveDigest,
   buildStationWorkbook,
   isEmailConfigured,
   getEmailConfigStatus,
@@ -38,7 +50,21 @@ import {
   buildTankerDispatchWhatsAppMessage,
 } from './src/engine/whatsappService.js';
 import { buildTmPersonalizedWhatsAppBrief } from './src/engine/whatsappBriefing.js';
-import { recommendTanker } from './src/engine/tanker.js';
+import { recommendTanker, parseTankCapacityLitres } from './src/engine/tanker.js';
+import { computeNetworkDowMultipliers, predictStation7dAndDryOut } from './src/engine/stationForecast.js';
+import { analyzeRspElasticity } from './src/engine/rspElasticity.js';
+import {
+  computeWeeklyExecutiveDigest,
+  buildWeeklyWhatsAppDigest,
+  buildWeeklyBoardWorkbookBuffer,
+} from './src/engine/weeklyDigest.js';
+import {
+  generateExecutiveRecommendations,
+  getAiAdvisorConfigStatus,
+  saveAiAdvisorRuntimeConfig,
+  scheduleAutoRecommendationWarmup,
+  type AiProviderChoice,
+} from './src/engine/recommendationAdvisor.js';
 import {
   loadTmTargetDailyFromFile,
   invalidateTmTargetDailyCache,
@@ -199,6 +225,8 @@ export async function saveAppSetting<T = any>(key: string, value: T): Promise<vo
   }
 }
 
+let lastLoggedDbLoadKey = '';
+
 async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
   const dbConnection = getDbConnectionDetails();
 
@@ -211,6 +239,10 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
         SUM(COALESCE(net_total_collection, collection))::float as collection,
         SUM(COALESCE(paytm, 0))::float as paytm_collection,
         SUM(COALESCE(net_cash_collection, 0))::float as cash_collection,
+        (
+          SUM(CASE WHEN sale_qty > 0 AND COALESCE(new_rate, erp_rate, 0) > 0 THEN sale_qty * COALESCE(new_rate, erp_rate) ELSE 0 END)::float
+          / NULLIF(SUM(CASE WHEN sale_qty > 0 AND COALESCE(new_rate, erp_rate, 0) > 0 THEN sale_qty ELSE 0 END), 0)::float
+        ) as nominal_rsp,
         COUNT(DISTINCT erp_code)::int as active_stations,
         COUNT(CASE WHEN sale_qty = 0 THEN 1 END)::int as zero_sale_count
       FROM sale_tracker
@@ -226,8 +258,10 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
     const availableDates = historyRows.map((hr: any) => hr.date.slice(0, 10)).sort().reverse();
     const maxDate = availableDates[0];
     const activeDate = requestedDate && availableDates.includes(requestedDate) ? requestedDate : maxDate;
-
-    console.log(`[DATABASE] Success! Found ${historyRows.length} days of history in PostgreSQL (active date: ${activeDate}).`);
+    const shouldLogDbLoad = `${activeDate}:${historyRows.length}` !== lastLoggedDbLoadKey;
+    if (shouldLogDbLoad) {
+      console.log(`[DATABASE] Success! Found ${historyRows.length} days of history in PostgreSQL (active date: ${activeDate}).`);
+    }
 
     const recent7dStationRows = await query<{ erp_code: string; date: string; sale_qty: number; paytm: number; collection: number }>(`
       SELECT
@@ -282,11 +316,15 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
       console.info('[DATABASE] Station/TM mapping table is not installed; using the current sale_tracker names and TM values.');
     }
 
-    const stateHistoryRows = await query<{ state: string; date: string; sale_qty: number }>(`
+    const stateHistoryRows = await query<{ state: string; date: string; sale_qty: number; nominal_rsp?: number }>(`
       SELECT
         COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state) AS state,
         s.sale_date::text AS date,
-        SUM(s.sale_qty)::float AS sale_qty
+        SUM(s.sale_qty)::float AS sale_qty,
+        (
+          SUM(CASE WHEN s.sale_qty > 0 AND COALESCE(s.new_rate, s.erp_rate, 0) > 0 THEN s.sale_qty * COALESCE(s.new_rate, s.erp_rate) ELSE 0 END)::float
+          / NULLIF(SUM(CASE WHEN s.sale_qty > 0 AND COALESCE(s.new_rate, s.erp_rate, 0) > 0 THEN s.sale_qty ELSE 0 END), 0)::float
+        ) AS nominal_rsp
       FROM sale_tracker s
       ${hasStationContactMapping
     ? `LEFT JOIN public.station_contact_mapping cm ON UPPER(TRIM(cm.erp_code)) = UPPER(TRIM(s.erp_code))
@@ -297,6 +335,59 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
       GROUP BY 1, s.sale_date
       ORDER BY 1, s.sale_date
     `, [activeDate]);
+
+    const zeroStreakRows = await query<{
+      erp_code: string;
+      last_active_date: string | null;
+      streak_days: number;
+      prior_active_burn: number;
+    }>(`
+      WITH zero_today AS (
+        SELECT DISTINCT erp_code
+        FROM sale_tracker
+        WHERE sale_date = $1::date AND COALESCE(sale_qty, 0) = 0
+      ),
+      last_pos AS (
+        SELECT z.erp_code, MAX(s.sale_date) AS last_active_date
+        FROM zero_today z
+        LEFT JOIN sale_tracker s
+          ON s.erp_code = z.erp_code AND s.sale_date < $1::date AND s.sale_qty > 0
+        GROUP BY z.erp_code
+      )
+      SELECT
+        lp.erp_code,
+        lp.last_active_date::text AS last_active_date,
+        GREATEST(1, (
+          SELECT COUNT(DISTINCT st.sale_date)::int
+          FROM sale_tracker st
+          WHERE st.erp_code = lp.erp_code
+            AND st.sale_date <= $1::date
+            AND (lp.last_active_date IS NULL OR st.sale_date > lp.last_active_date)
+        )) AS streak_days,
+        COALESCE((
+          SELECT AVG(sub.sale_qty)::float
+          FROM (
+            SELECT s2.sale_qty
+            FROM sale_tracker s2
+            WHERE s2.erp_code = lp.erp_code
+              AND s2.sale_date < $1::date
+              AND s2.sale_qty > 0
+            ORDER BY s2.sale_date DESC
+            LIMIT 7
+          ) sub
+        ), 0)::float AS prior_active_burn
+      FROM last_pos lp
+    `, [activeDate]);
+    const zeroStreakByErp = new Map(
+      zeroStreakRows.map((zr) => [
+        String(zr.erp_code || '').trim().toUpperCase(),
+        {
+          lastActiveDate: zr.last_active_date ? zr.last_active_date.slice(0, 10) : null,
+          streakDays: Math.max(1, Number(zr.streak_days) || 1),
+          priorActiveBurn: Number(zr.prior_active_burn) || 0,
+        },
+      ]),
+    );
 
     const latestStations = await query(`
       SELECT 
@@ -346,7 +437,10 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
       return null;
     }
 
-    console.log(`[DATABASE] Loaded ${latestStations.length} stations for date: ${latestStations[0].sale_date}`);
+    if (shouldLogDbLoad) {
+      lastLoggedDbLoadKey = `${activeDate}:${historyRows.length}`;
+      console.log(`[DATABASE] Loaded ${latestStations.length} stations for date: ${latestStations[0].sale_date}`);
+    }
 
     const activeStns = latestStations.filter((r: any) => r.sale_qty > 0);
     const networkAvgSale = activeStns.length > 0 
@@ -381,6 +475,12 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
         });
       }
     }
+
+    const networkDowMultipliers = computeNetworkDowMultipliers(
+      historyRows
+        .filter((hr: any) => hr.date.slice(0, 10) <= activeDate)
+        .map((hr: any) => ({ date: hr.date.slice(0, 10), sale_qty: Number(hr.sale_qty) || 0 })),
+    );
 
     const stations: StationRecord[] = latestStations.map((r: any, i: number) => {
       const erpKey = String(r.erp_code || '').trim().toUpperCase();
@@ -494,6 +594,40 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
         ? Number(((projectedEomSaleQty / monthlyTargetVal) * 100).toFixed(1))
         : 0;
 
+      const resolvedTankCap = r.tank_cap || PRODUCT_CONFIG.analytics.defaultTankCapacity;
+      const installedTankCapLtr = parseTankCapacityLitres(resolvedTankCap);
+      const availableUllageLtr =
+        installedTankCapLtr !== null ? Math.max(0, Math.round(installedTankCapLtr - closingDip)) : null;
+
+      const dryOutPrediction = predictStation7dAndDryOut(
+        saleDateStr,
+        closingDip,
+        dailyBurn,
+        stationRecent7d,
+        networkDowMultipliers,
+      );
+
+      // Chronic Zero-Sale Streak & SLA Escalation Tier
+      const zeroMeta = saleQty === 0 ? zeroStreakByErp.get(erpKey) : undefined;
+      const streakDays = saleQty === 0 ? (zeroMeta?.streakDays ?? 1) : 0;
+      const priorActiveBurn = saleQty === 0
+        ? (zeroMeta?.priorActiveBurn && zeroMeta.priorActiveBurn > 0 ? zeroMeta.priorActiveBurn : stationTarget || networkAvgSale)
+        : 0;
+      const slaTier =
+        streakDays === 0
+          ? undefined
+          : streakDays <= 2
+            ? 'Tier 1: Field / SS Check (24h SLA)'
+            : streakDays <= 7
+              ? 'Tier 2: TM Escalation (48h SLA)'
+              : streakDays <= 14
+                ? 'Tier 3: Zonal / Coord Escalation'
+                : 'Tier 4: HO / PESO Legal / Structural';
+      const stationNominalRsp =
+        r.new_rate || r.erp_rate || PRODUCT_CONFIG.analytics.fallbackRetailPricePerLitre;
+      const estLostLitres = streakDays > 0 ? Math.round(streakDays * priorActiveBurn) : 0;
+      const estLostRevenueRs = streakDays > 0 ? Math.round(estLostLitres * stationNominalRsp) : 0;
+
       return {
         id: `station-${i + 1}-${r.erp_code}`,
         erp_code: r.erp_code,
@@ -559,6 +693,22 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
         projected_eom_achievement_pct: projectedEomAchievementPct,
         prior_7d_digital_pct: prior7dDigitalPct,
         cash_spike_pct: cashSpikePct,
+        smart_days_left: dryOutPrediction.smart_days_left,
+        expected_dryout_date: dryOutPrediction.expected_dryout_date,
+        expected_dryout_shift: dryOutPrediction.expected_dryout_shift,
+        expected_dryout_label: dryOutPrediction.expected_dryout_label,
+        installed_tank_capacity_ltr: installedTankCapLtr,
+        available_ullage_ltr: availableUllageLtr,
+        ...(saleQty === 0
+          ? {
+              zero_sale_streak_days: streakDays,
+              last_active_sale_date: zeroMeta?.lastActiveDate ?? null,
+              prior_active_burn_lpd: Number(priorActiveBurn.toFixed(1)),
+              zero_sale_sla_tier: slaTier,
+              estimated_lost_litres: estLostLitres,
+              estimated_lost_revenue_rs: estLostRevenueRs,
+            }
+          : {}),
       };
     });
 
@@ -589,6 +739,7 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
           cash_collection: cashColl,
           digital_pct: totalColl > 0 ? Number(((paytmColl / denom) * 100).toFixed(1)) : 0,
           cash_pct: totalColl > 0 ? Number(((cashColl / denom) * 100).toFixed(1)) : 0,
+          nominal_rsp: hr.nominal_rsp ? Number(Number(hr.nominal_rsp).toFixed(2)) : Math.round(effRsp * 100) / 100,
         };
       });
 
@@ -618,7 +769,7 @@ async function processDataset(
   availableDates: string[] = [],
   previousDate: string | null = null,
   tmTargetDaily: TmTargetDailySummary | null = null,
-  stateHistoryRows: Array<{ state: string; date: string; sale_qty: number }> = []
+  stateHistoryRows: Array<{ state: string; date: string; sale_qty: number; nominal_rsp?: number }> = []
 ) {
   const dailyView = getDailyView(stations);
   const statesSummary = getStatePeriodView(stations);
@@ -839,7 +990,19 @@ async function processDataset(
     learningStatus = 'Adaptive walk-forward & disk-persisted forecast error learning is active.';
   }
 
-  const forecastEngineResult = generateForecast(historySeries, 7, stations, persistedErrors);
+  const stationActionsStore = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>(
+    'station_action_tracker',
+    {},
+  );
+  const activeStationActions = stationActionsStore[dailyView.sale_date] || {};
+
+  const forecastEngineResult = generateForecast(
+    historySeries,
+    7,
+    stations,
+    persistedErrors,
+    activeStationActions,
+  );
   const stateForecasts = generateStateForecasts(
     stateHistoryRows.map((row) => ({
       ...row,
@@ -961,8 +1124,44 @@ async function processDataset(
       ? Number((((totalSaleQty - previousDateSaleQty) / previousDateSaleQty) * 100).toFixed(1))
       : null;
 
-  return {
+  const latestAvailableDate = availableDates[0] || dailyView.sale_date;
+  const isHistoricalRequest = Boolean(availableDates.length > 0 && dailyView.sale_date !== latestAvailableDate);
+  const { dateStr: currentIstDate } = getCurrentIstDateAndMinutes();
+  const currentMs = Date.parse(`${currentIstDate}T00:00:00Z`);
+  const latestMs = Date.parse(`${latestAvailableDate}T00:00:00Z`);
+  const expectedOperatingDate = new Date(currentMs - 86400000).toISOString().slice(0, 10);
+  const lagDays = Number.isFinite(currentMs) && Number.isFinite(latestMs)
+    ? Math.max(0, Math.round((currentMs - latestMs) / 86400000))
+    : 0;
+  // Normal daily workflow: uploading yesterday's (T-1) sheet today -> lagDays <= 1 is fresh!
+  const isStaleData = !isHistoricalRequest && lagDays >= 2;
+  const freshnessStatusLabel = lagDays === 0
+    ? 'Same-day telemetry loaded'
+    : lagDays === 1
+    ? `Up to date (Yesterday T-1: ${latestAvailableDate})`
+    : `Stale by ${lagDays} days (Latest DB: ${latestAvailableDate}, Expected: ${expectedOperatingDate})`;
+
+  const rspElasticity = analyzeRspElasticity(
+    historySeries,
+    stateHistoryRows.map((row) => ({
+      state: normalizeStateCode(row.state),
+      date: row.date.slice(0, 10),
+      sale_qty: Number(row.sale_qty) || 0,
+      nominal_rsp: row.nominal_rsp ? Number(row.nominal_rsp) : undefined,
+    })),
+  );
+
+  const basePayload: any = {
     date: dailyView.sale_date,
+    data_freshness: {
+      latest_db_date: latestAvailableDate,
+      current_ist_date: currentIstDate,
+      expected_operating_date: expectedOperatingDate,
+      lag_days: lagDays,
+      is_stale: isStaleData,
+      status_label: freshnessStatusLabel,
+    },
+    rsp_elasticity: rspElasticity,
     available_dates: availableDates.length > 0 ? availableDates : [dailyView.sale_date],
     previous_date: previousDate,
     previous_date_sale_qty: previousDateSaleQty,
@@ -1017,11 +1216,14 @@ async function processDataset(
         }
       : undefined,
   };
+  basePayload.weekly_digest = computeWeeklyExecutiveDigest(basePayload);
+  return basePayload;
 }
 
 // Single-flight: concurrent callers (UI polls, automation, alerts) share one DB load
 // instead of stampeding PostgreSQL with parallel heavy queries.
 const telemetryInFlight = new Map<string, Promise<any>>();
+let lastLoggedDbVerificationKey = '';
 
 async function getTelemetryData(forceRefresh = false, requestedDate?: string) {
   const key = `${forceRefresh ? 'r' : 'c'}:${requestedDate || ''}`;
@@ -1095,33 +1297,47 @@ async function getTelemetryDataUncoalesced(forceRefresh = false, requestedDate?:
     },
   };
 
-  // Output formatted diagnostic log on server
-  console.log(`\n======================================================`);
-  console.log(`[DATABASE CONNECTION & QUERY VERIFICATION]`);
-  console.log(`Connection String : ${dbAudit.connection_string}`);
-  console.log(`Database Host     : ${dbAudit.host} / ${dbAudit.database}`);
-  console.log(`Database User     : ${dbAudit.user}`);
-  console.log(`Database Status   : ${dbAudit.connected ? 'ONLINE (PostgreSQL)' : 'OFFLINE'}`);
-  console.log(`Active UI Source  : ${loadedTelemetry.source_file}`);
-  if (dbAudit.connected) {
-    console.log(`Total Rows in DB  : ${dbAudit.total_rows} (${dbAudit.distinct_days || 0} distinct days, ${dbAudit.distinct_stations || 0} stations)`);
-    console.log(`Date Range in DB  : ${dbAudit.min_date} to ${dbAudit.max_date}`);
-    console.log(`Latest DB Date    : ${dbAudit.latest_date} (${dbAudit.latest_date_stations} stations, ${dbAudit.latest_date_sale_qty?.toLocaleString()} L)`);
-    console.log(`UI Rendered Stats : ${loadedTelemetry.date} (${loadedTelemetry.stations_total} stations, ${loadedTelemetry.total_sale_qty.toLocaleString()} L)`);
+  // Log the full verification banner on startup or whenever active date / row count / discrepancy state changes
+  const verificationKey = `${loadedTelemetry.date}:${dbAudit.total_rows}:${dbAudit.latest_date}:${hasDiscrepancy}`;
+  if (verificationKey !== lastLoggedDbVerificationKey) {
+    lastLoggedDbVerificationKey = verificationKey;
+    console.log(`\n======================================================`);
+    console.log(`[DATABASE CONNECTION & QUERY VERIFICATION]`);
+    console.log(`Connection String : ${dbAudit.connection_string}`);
+    console.log(`Database Host     : ${dbAudit.host} / ${dbAudit.database}`);
+    console.log(`Database User     : ${dbAudit.user}`);
+    console.log(`Database Status   : ${dbAudit.connected ? 'ONLINE (PostgreSQL)' : 'OFFLINE'}`);
+    console.log(`Active UI Source  : ${loadedTelemetry.source_file}`);
+    if (dbAudit.connected) {
+      console.log(`Total Rows in DB  : ${dbAudit.total_rows} (${dbAudit.distinct_days || 0} distinct days, ${dbAudit.distinct_stations || 0} stations)`);
+      console.log(`Date Range in DB  : ${dbAudit.min_date} to ${dbAudit.max_date}`);
+      console.log(`Latest DB Date    : ${dbAudit.latest_date} (${dbAudit.latest_date_stations} stations, ${dbAudit.latest_date_sale_qty?.toLocaleString()} L)`);
+      console.log(`UI Rendered Stats : ${loadedTelemetry.date} (${loadedTelemetry.stations_total} stations, ${loadedTelemetry.total_sale_qty.toLocaleString()} L)`);
+    }
+    console.log(`Discrepancy Audit : ${discrepancyReason}`);
+    console.log(`======================================================\n`);
   }
-  console.log(`Discrepancy Audit : ${discrepancyReason}`);
-  console.log(`======================================================\n`);
 
   if (!isHistoricalInspection) {
     cachedTelemetry = loadedTelemetry;
     lastLoadedTime = now;
+    scheduleAutoRecommendationWarmup(loadedTelemetry);
   }
   return loadedTelemetry;
 }
 
+const QUIET_API_POLL_PATHS = new Set([
+  '/api/whatsapp/status',
+  '/api/whatsapp/config',
+  '/api/whatsapp/logs',
+  '/api/email/status',
+  '/api/holidays',
+  '/api/recommendations/config',
+]);
+
 // REST API Endpoints
 app.use((req, res, next) => {
-  if (req.url.startsWith('/api/')) {
+  if (req.url.startsWith('/api/') && !(req.method === 'GET' && QUIET_API_POLL_PATHS.has(req.path))) {
     console.log(`[API REQUEST] ${req.method} ${req.url}`);
   }
   next();
@@ -1321,11 +1537,14 @@ app.post('/api/email/config', (req: Request, res: Response) => {
     return;
   }
   try {
-    const { senderEmail, recipientEmails, appPassword } = req.body || {};
+    const { senderEmail, recipientEmails, ccEmails, appPassword } = req.body || {};
     const sender = typeof senderEmail === 'string' ? senderEmail.trim() : '';
     const recipients = typeof recipientEmails === 'string'
       ? recipientEmails.split(',').map((e: string) => e.trim()).filter(Boolean)
       : [];
+    const ccList = typeof ccEmails === 'string'
+      ? ccEmails.split(',').map((e: string) => e.trim()).filter(Boolean)
+      : undefined;
     if (sender && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sender)) {
       res.status(400).json({ error: 'Invalid Sender Gmail address.' });
       return;
@@ -1334,9 +1553,14 @@ app.post('/api/email/config', (req: Request, res: Response) => {
       res.status(400).json({ error: 'One or more recipient email addresses are invalid.' });
       return;
     }
+    if (ccList && ccList.some((e: string) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))) {
+      res.status(400).json({ error: 'One or more CC email addresses are invalid.' });
+      return;
+    }
     saveRuntimeEmailConfig({
       senderEmail: sender,
       recipientEmails: recipients.join(', '),
+      ...(ccList !== undefined ? { ccEmails: ccList.join(', ') } : {}),
       appPassword: typeof appPassword === 'string' && appPassword.trim() ? appPassword.trim() : undefined,
     });
     res.json({
@@ -1406,6 +1630,8 @@ app.post('/api/station-actions', async (req: Request, res: Response) => {
       if (oldest) delete nextStore[oldest];
     }
     await saveAppSetting('station_action_tracker', nextStore);
+    cachedTelemetry = null;
+    lastLoadedTime = 0;
     res.json({ success: true, date: dateKey, erp_code: code, entry });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1596,13 +1822,142 @@ app.post('/api/sales/ingest', async (req: Request, res: Response) => {
     );
     cachedTelemetry = null;
     lastLoadedTime = 0;
-    await getTelemetryData(true);
+    const freshTelemetry = await getTelemetryData(true);
+    if (freshTelemetry) {
+      scheduleAutoRecommendationWarmup(freshTelemetry, true);
+    }
     res.json({
       ...result,
       message: `Successfully loaded ${result.insertedRows} station records for ${result.saleDate} (${Math.round(result.totalSaleQty).toLocaleString('en-IN')} L).`,
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// Editable Holiday Calendar (.xlsx) API Endpoints
+app.get('/api/holidays', (_req: Request, res: Response) => {
+  res.json(getHolidayCalendarSummary());
+});
+
+app.get('/api/holidays/download', async (_req: Request, res: Response) => {
+  try {
+    await ensureAndLoadHolidayCalendarExcel();
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader('Content-Disposition', 'attachment; filename="Holiday Calendar.xlsx"');
+    res.sendFile(HOLIDAY_EXCEL_PATH);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/holidays/upload', async (req: Request, res: Response) => {
+  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
+    res.status(403).json({ error: 'Holiday Calendar upload is only available from this computer.' });
+    return;
+  }
+  try {
+    const { base64Data } = req.body || {};
+    if (!base64Data || typeof base64Data !== 'string') {
+      res.status(400).json({ error: 'Missing Excel file payload.' });
+      return;
+    }
+    const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    const summary = await uploadHolidayCalendarBuffer(buffer);
+    clearWalkForwardCache();
+    cachedTelemetry = null;
+    lastLoadedTime = 0;
+    res.json({
+      success: true,
+      ...summary,
+      message: `Loaded ${summary.totalHolidays} holidays across ${summary.yearsCovered.join(', ')} into Holiday Calendar.xlsx.`,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Weekly Executive Board Digest Endpoints (.xlsx, Email, WhatsApp)
+app.get('/api/weekly-digest/xlsx', async (req: Request, res: Response) => {
+  try {
+    const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+      ? req.query.date
+      : undefined;
+    const telemetry = await getTelemetryData(false, requestedDate);
+    if (!telemetry) {
+      res.status(503).send('No telemetry available');
+      return;
+    }
+    const buf = await buildWeeklyBoardWorkbookBuffer(telemetry);
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename=GO_Gas_Weekly_Board_Digest_${telemetry.date}.xlsx`,
+    );
+    res.send(buf);
+  } catch (err: any) {
+    res.status(500).send(err.message);
+  }
+});
+
+app.post('/api/weekly-digest/send-email', async (req: Request, res: Response) => {
+  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
+    res.status(403).json({ error: 'Weekly digest email dispatch is only available from this computer.' });
+    return;
+  }
+  try {
+    const telemetry = await getTelemetryData(true);
+    if (!telemetry) {
+      res.status(503).json({ error: 'PostgreSQL telemetry is unavailable.' });
+      return;
+    }
+    const summary = telemetry.weekly_digest || computeWeeklyExecutiveDigest(telemetry);
+    const workbookBuf = await buildWeeklyBoardWorkbookBuffer(telemetry);
+    const pdfBuf = buildExecutivePdfBuffer({
+      date: telemetry.date,
+      stations: telemetry.all_stations,
+      statesSummary: telemetry.states_summary,
+      tmSummary: telemetry.tm_summary,
+      telemetry,
+    });
+    const result = await sendWeeklyExecutiveDigest(telemetry, summary, workbookBuf, pdfBuf);
+    const ccSuffix = result.ccCount ? ` (+ ${result.ccCount} CC)` : '';
+    res.json({
+      success: true,
+      message: `Weekly Executive Board Digest (.xlsx + .pdf) emailed to ${result.recipientCount} recipient(s)${ccSuffix}.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: `Weekly digest email failed: ${err.message}` });
+  }
+});
+
+app.post('/api/weekly-digest/send-whatsapp', async (req: Request, res: Response) => {
+  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
+    res.status(403).json({ error: 'Weekly digest WhatsApp dispatch is only available from this computer.' });
+    return;
+  }
+  try {
+    const telemetry = await getTelemetryData(true);
+    if (!telemetry) {
+      res.status(503).json({ error: 'PostgreSQL telemetry is unavailable.' });
+      return;
+    }
+    const summary = telemetry.weekly_digest || computeWeeklyExecutiveDigest(telemetry);
+    const message = buildWeeklyWhatsAppDigest(summary);
+    const result = await sendWhatsAppMessage('briefing', message);
+    res.json({
+      success: true,
+      message: `Weekly Board Digest sent via WhatsApp to ${result.recipientCount} recipient(s).`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: `Weekly digest WhatsApp failed: ${err.message}` });
   }
 });
 
@@ -1630,8 +1985,9 @@ app.post('/api/email/send', async (req: Request, res: Response) => {
 
     const result = await sendExecutiveBriefing(telemetry);
     lastEmailSentAt = Date.now();
+    const ccSuffix = result.ccCount ? ` (+ ${result.ccCount} CC)` : '';
     res.json({
-      message: `Executive briefing sent to ${result.recipientCount} configured recipient(s).`,
+      message: `Executive briefing sent to ${result.recipientCount} configured recipient(s)${ccSuffix}.`,
       date: telemetry.date,
     });
   } catch (error) {
@@ -1798,6 +2154,69 @@ app.get('/api/analysis', async (_req: Request, res: Response) => {
       return;
     }
     res.json(telemetry.comprehensive_analysis);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Report 33: AI Strategic Decision & Growth Potential Advisor (Google Gemini + Proof Verifier)
+app.get('/api/recommendations/config', (_req: Request, res: Response) => {
+  res.json(getAiAdvisorConfigStatus());
+});
+
+app.post('/api/recommendations/config', (req: Request, res: Response) => {
+  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
+    res.status(403).json({ error: 'AI Advisor configuration is only available from this computer.' });
+    return;
+  }
+  try {
+    const {
+      providerPreference,
+      geminiApiKey,
+      geminiModel,
+      autoGenerateOnLoad,
+      dailyCallLimit,
+    } = req.body || {};
+    const status = saveAiAdvisorRuntimeConfig({
+      providerPreference: typeof providerPreference === 'string' ? (providerPreference as AiProviderChoice) : undefined,
+      geminiApiKey: typeof geminiApiKey === 'string' ? geminiApiKey : undefined,
+      geminiModel: typeof geminiModel === 'string' ? geminiModel : undefined,
+      autoGenerateOnLoad: typeof autoGenerateOnLoad === 'boolean' ? autoGenerateOnLoad : undefined,
+      dailyCallLimit:
+        dailyCallLimit !== undefined && Number(dailyCallLimit) >= 1
+          ? Number(dailyCallLimit)
+          : undefined,
+    });
+    res.json(status);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/recommendations', async (req: Request, res: Response) => {
+  try {
+    const requestedDate =
+      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : undefined;
+    const forceRefresh = req.query.refresh === 'true';
+    const overrideProvider =
+      typeof req.query.provider === 'string' &&
+      ['gemini', 'deterministic'].includes(req.query.provider)
+        ? (req.query.provider as AiProviderChoice)
+        : undefined;
+
+    const telemetry = await getTelemetryData(false, requestedDate);
+    if (!telemetry) {
+      res.status(503).json({ error: 'PostgreSQL telemetry is unavailable.' });
+      return;
+    }
+
+    const report = await generateExecutiveRecommendations(telemetry, {
+      forceRefresh,
+      overrideProvider,
+    });
+    res.json(report);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -2224,6 +2643,38 @@ async function startServer() {
       console.info(`[EMAIL CRON] Automated email schedule (${EMAIL_SCHEDULE_LABEL}) is on standby until configured via Morning Briefing UI or .env.`);
     }
 
+    // Automated Monday 09:00 AM IST Weekly Executive Board Digest (Email + WhatsApp)
+    cron.schedule(
+      '0 9 * * 1',
+      async () => {
+        console.log('[WEEKLY DIGEST CRON] Running Monday 09:00 AM IST Weekly Executive Board Digest...');
+        try {
+          const telemetry = await getTelemetryData(true);
+          if (!telemetry) return;
+          const summary = telemetry.weekly_digest || computeWeeklyExecutiveDigest(telemetry);
+          if (isEmailConfigured()) {
+            const wbBuf = await buildWeeklyBoardWorkbookBuffer(telemetry);
+            const pdfBuf = buildExecutivePdfBuffer({
+              date: telemetry.date,
+              stations: telemetry.all_stations,
+              statesSummary: telemetry.states_summary,
+              tmSummary: telemetry.tm_summary,
+              telemetry,
+            });
+            await sendWeeklyExecutiveDigest(telemetry, summary, wbBuf, pdfBuf);
+            console.log('[WEEKLY DIGEST CRON] Sent Weekly Executive Board Digest email.');
+          }
+          if (getWhatsAppStatus().connected) {
+            await sendWhatsAppMessage('briefing', buildWeeklyWhatsAppDigest(summary));
+            console.log('[WEEKLY DIGEST CRON] Sent Weekly Executive Board Digest WhatsApp.');
+          }
+        } catch (err: any) {
+          console.error(`[WEEKLY DIGEST CRON] Error: ${err.message}`);
+        }
+      },
+      { timezone: APP_TIMEZONE },
+    );
+
     const refreshLearningData = () => {
       void getTelemetryData(true).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
@@ -2261,6 +2712,37 @@ async function startServer() {
         console.error(`[AUTO-INGEST] Failed to auto-ingest sale.xlsx: ${err.message}`);
       } finally {
         autoLoadInProgress = false;
+      }
+    });
+
+    // Ensure Holiday Calendar.xlsx (2026–2027+) exists on disk and watch for Excel edits
+    void ensureAndLoadHolidayCalendarExcel()
+      .then((summary) => {
+        console.log(
+          `[HOLIDAY CALENDAR] Active from ${summary.sourceFile}: ${summary.totalHolidays} dates covering ${summary.yearsCovered.join(', ')}.`,
+        );
+      })
+      .catch((err: any) => {
+        console.warn(`[HOLIDAY CALENDAR] Fallback active: ${err.message}`);
+      });
+
+    let lastHolidayMtime = fs.existsSync(HOLIDAY_EXCEL_PATH) ? fs.statSync(HOLIDAY_EXCEL_PATH).mtimeMs : 0;
+    fs.watchFile(HOLIDAY_EXCEL_PATH, { interval: 5000 }, async (curr, prev) => {
+      if (curr.mtimeMs === 0 || curr.mtimeMs <= prev.mtimeMs || curr.mtimeMs === lastHolidayMtime) {
+        return;
+      }
+      lastHolidayMtime = curr.mtimeMs;
+      try {
+        const summary = await ensureAndLoadHolidayCalendarExcel(HOLIDAY_EXCEL_PATH);
+        clearWalkForwardCache();
+        cachedTelemetry = null;
+        lastLoadedTime = 0;
+        console.log(
+          `[HOLIDAY CALENDAR] Reloaded updated Holiday Calendar.xlsx (${summary.totalHolidays} holidays across ${summary.yearsCovered.join(', ')}).`,
+        );
+        await getTelemetryData(true);
+      } catch (err: any) {
+        console.error(`[HOLIDAY CALENDAR] Failed to reload Holiday Calendar.xlsx: ${err.message}`);
       }
     });
 

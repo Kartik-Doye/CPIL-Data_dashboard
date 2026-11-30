@@ -16,10 +16,11 @@ import { TMLeaderboard } from './components/TMLeaderboard';
 import { CustomerChurnPredictor } from './components/CustomerChurnPredictor';
 import { ExecutiveTelemetry, StationRecord, DatabaseDiagnostics } from './types';
 import { getStatePeriodView, getTMPeriodView, getTypePeriodView } from './engine/analyticsViews';
-import { Loader2, Database, RefreshCw } from 'lucide-react';
+import { Loader2, Database, RefreshCw, AlertTriangle, Upload } from 'lucide-react';
 import productConfig from '../../product-config.json';
 
 const AIMLForecast = lazy(() => import('./components/AIMLForecast').then((m) => ({ default: m.AIMLForecast })));
+const AIRecommendationsReport = lazy(() => import('./components/AIRecommendationsReport').then((m) => ({ default: m.AIRecommendationsReport })));
 const WhatIfSimulator = lazy(() => import('./components/WhatIfSimulator').then((m) => ({ default: m.WhatIfSimulator })));
 const DataAnalysisSuite = lazy(() => import('./components/DataAnalysisSuite').then((m) => ({ default: m.DataAnalysisSuite })));
 const TargetTracker = lazy(() => import('./components/TargetTracker').then((m) => ({ default: m.TargetTracker })));
@@ -457,6 +458,33 @@ export function App() {
         />
       )}
 
+      {/* T-1 Stale Sales Data Banner (only triggers when DB is >=2 days behind today) */}
+      {data?.data_freshness?.is_stale && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-300 dark:border-amber-500/40 px-4 lg:px-6 py-2.5">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                <strong>Stale Data Warning:</strong> Latest sales sheet in PostgreSQL is{' '}
+                <code className="font-mono font-bold">{data.data_freshness.latest_db_date}</code> (
+                {data.data_freshness.lag_days} days behind today{' '}
+                <code className="font-mono">{data.data_freshness.current_ist_date}</code>). Upload{' '}
+                <code className="font-mono font-bold">{data.data_freshness.expected_operating_date}</code>{' '}
+                sales so today&apos;s forecasts and 02:15 PM / 06:30 PM briefings reflect yesterday&apos;s actuals.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsSalesUploadOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold shrink-0 cursor-pointer shadow-2xs transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Upload {data.data_freshness.expected_operating_date} Sales (.xlsx)</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area */}
       <main className={`flex-1 max-w-7xl w-full mx-auto ${isCompact ? 'p-3 lg:p-4' : 'p-4 lg:p-6'}`}>
         {loading && !data && (
@@ -483,7 +511,7 @@ export function App() {
                 <div className="font-semibold text-slate-700 dark:text-slate-300">Quick Connection Checklist:</div>
                 <ul className="space-y-1.5 text-slate-600 dark:text-slate-400 list-disc list-inside">
                   <li><strong>Start PostgreSQL:</strong> {productConfig.ui.databaseServiceStartHelp}</li>
-                  <li><strong>Check Credentials:</strong> Open <code className="font-mono text-orange-600 dark:text-orange-400">Analytical Dashboard/.env</code> and enter your password for <code className="font-mono">BOT_READER_PASSWORD</code>.</li>
+                  <li><strong>Check Credentials:</strong> Open <code className="font-mono text-orange-600 dark:text-orange-400">.env</code> in the project root and enter your password for <code className="font-mono">BOT_READER_PASSWORD</code>.</li>
                   <li><strong>Run 1-Click Tester:</strong> Double-click <code className="font-mono text-indigo-600 dark:text-indigo-400 font-bold">run-test-db.bat</code> to verify your table and row count.</li>
                 </ul>
               </div>
@@ -527,6 +555,13 @@ export function App() {
               />
             )}
 
+            {activeTab === 'ai_advisor' && (
+              <AIRecommendationsReport
+                telemetry={data}
+                onSelectStation={setSelectedStationFor360}
+              />
+            )}
+
             {activeTab === 'dispatch' && (
               <TankerDispatchReport
                 stations={filteredStations}
@@ -545,13 +580,20 @@ export function App() {
               />
             )}
 
-            {activeTab === 'briefing' && <DailyBriefing data={data} />}
+            {activeTab === 'briefing' && (
+              <DailyBriefing
+                data={data}
+                onOpenWhatsApp={() => setIsWhatsAppOpen(true)}
+              />
+            )}
 
             {activeTab === 'forecast' && (
               <AIMLForecast
                 forecast={data.forecast}
                 stateForecasts={data.state_forecasts || []}
+                rspElasticity={data.rsp_elasticity}
                 currentSale={data.total_sale_qty}
+                onRefreshTelemetry={() => fetchData(true, 0, selectedDate)}
               />
             )}
 

@@ -71,6 +71,14 @@ export const ReportsSideDrawer: React.FC<ReportsSideDrawerProps> = ({
           icon: <LayoutDashboard className="w-4 h-4 text-orange-500" />,
         },
         {
+          id: 'ai_advisor',
+          label: 'Report 33: AI Decision & Potential Advisor',
+          description: 'Proof-verified CMD, Sales, Logistics & Analyst actions powered by Google Gemini',
+          icon: <Sparkles className="w-4 h-4 text-orange-500" />,
+          badge: 'Zero-Assumption',
+          badgeColor: 'text-orange-700 dark:text-orange-300 bg-orange-50 dark:bg-orange-950/40 border-orange-200 dark:border-orange-500/30',
+        },
+        {
           id: 'briefing',
           label: 'Morning Executive Briefing',
           description: 'Structured 1-page summary ready for WhatsApp & Email broadcast',

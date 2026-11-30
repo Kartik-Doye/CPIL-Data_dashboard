@@ -73,6 +73,18 @@ export interface StationRecord {
   projected_eom_achievement_pct?: number;
   prior_7d_digital_pct?: number;
   cash_spike_pct?: number;
+  smart_days_left?: number;
+  expected_dryout_date?: string | null;
+  expected_dryout_shift?: string;
+  expected_dryout_label?: string;
+  installed_tank_capacity_ltr?: number | null;
+  available_ullage_ltr?: number | null;
+  zero_sale_streak_days?: number;
+  last_active_sale_date?: string | null;
+  prior_active_burn_lpd?: number;
+  zero_sale_sla_tier?: string;
+  estimated_lost_litres?: number;
+  estimated_lost_revenue_rs?: number;
 }
 
 export interface StateSummary {
@@ -170,7 +182,10 @@ export interface ForecastPoint {
   raw_ensemble?: number;
   adaptive_adjustment_litres?: number;
   festival_name?: string;
+  festival_impact?: 'Dip' | 'Surge' | 'Uncertain';
+  festival_adjustment_litres?: number;
   festival_note?: string;
+  station_status_adjustment_litres?: number;
 }
 
 export interface ForecastResult {
@@ -214,6 +229,7 @@ export interface ForecastResult {
     predicted_weekday?: number;
     closest_model: string;
     closest_model_prediction: number;
+    reason: string;
     adaptive_correction_litres?: number;
     source?: 'saved_feedback' | 'walk_forward';
     explanation: string;
@@ -229,6 +245,30 @@ export interface ForecastResult {
     best_recent_model: string;
     saturday_dip_pct?: number;
     sunday_dip_pct?: number;
+  };
+  weekly_accuracy?: Array<{
+    week_label: string;
+    start_date: string;
+    end_date: string;
+    scored_days: number;
+    actual_litres: number;
+    predicted_litres: number;
+    wape_pct: number;
+    accuracy_pct: number;
+    bias_pct: number;
+  }>;
+  operational_adjustment?: {
+    maintenance_stations: number;
+    open_stockout_stations: number;
+    dispatched_recovery_stations: number;
+    day1_adjustment_litres: number;
+    summary: string;
+  };
+  holiday_calendar_meta?: {
+    source_file: string;
+    total_holidays: number;
+    years_covered: number[];
+    updated_at: string;
   };
   data_quality?: {
     outages_imputed: number;
@@ -250,6 +290,7 @@ export interface DailyHistoricalPoint {
   cash_collection?: number;
   digital_pct?: number;
   cash_pct?: number;
+  nominal_rsp?: number;
 }
 
 export interface StockoutRiskStation {
@@ -369,6 +410,68 @@ export interface ExecutiveTelemetry {
   type_summary: TypeSummary[];
   all_stations: StationRecord[];
   db_diagnostics?: DatabaseDiagnostics;
+  data_freshness?: {
+    latest_db_date: string;
+    current_ist_date: string;
+    expected_operating_date: string;
+    lag_days: number;
+    is_stale: boolean;
+    status_label: string;
+  };
+  rsp_elasticity?: {
+    events: Array<{
+      date: string;
+      scope: string;
+      old_rsp: number;
+      new_rsp: number;
+      delta_rsp: number;
+      pct_rsp_change: number;
+      pre_7d_avg_qty: number;
+      post_7d_avg_qty: number;
+      volume_change_litres: number;
+      volume_change_pct: number;
+      implied_elasticity: number | null;
+      litres_per_rupee_change: number | null;
+    }>;
+    median_elasticity: number | null;
+    avg_volume_shift_per_rupee_pct: number | null;
+    latest_network_rsp: number;
+    rsp_30d_delta: number;
+    narrative: string;
+  };
+  weekly_digest?: {
+    anchor_date: string;
+    this_week_range: string;
+    prev_week_range: string;
+    this_7d_litres: number;
+    prev_7d_litres: number;
+    wow_litres_pct: number | null;
+    this_7d_collection: number;
+    prev_7d_collection: number;
+    wow_collection_pct: number | null;
+    this_7d_digital_pct: number;
+    prev_7d_digital_pct: number;
+    digital_shift_pts: number;
+    avg_active_stations: number;
+    mtd_achieved_litres: number;
+    monthly_target_litres: number;
+    mtd_achieved_pct: number;
+    projected_eom_pct: number;
+    next_7d_forecast_litres: number;
+    latest_weekly_forecast_accuracy_pct: number | null;
+    chronic_zero_count_3d_plus: number;
+    chronic_lost_revenue_rs: number;
+    top_tms: Array<{ tm: string; sale_qty: number; efficiency_pct: number; mtd_pct: number }>;
+    lagging_tms: Array<{ tm: string; sale_qty: number; efficiency_pct: number; mtd_pct: number }>;
+    chronic_zero_top5: Array<{
+      erp_code: string;
+      alds_name: string;
+      state: string;
+      tm: string;
+      streak_days: number;
+      lost_revenue_rs: number;
+    }>;
+  };
   tm_target_meta?: {
     source_file: string;
     period_label: string;

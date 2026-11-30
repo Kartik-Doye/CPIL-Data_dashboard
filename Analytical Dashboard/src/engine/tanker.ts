@@ -3,7 +3,11 @@ import productConfig from '../../../product-config.json';
 export interface TankerRecommendation {
   requiredVolumeLtr: number;
   tankerLabel: string;
-  ullageCapped?: boolean;
+  installedTankLabel: string;
+  installedTankCapacityLtr: number | null;
+  availableUllageLtr: number | null;
+  safePesoFillLimitLtr: number | null;
+  ullageCapped: boolean;
 }
 
 export function parseTankCapacityLitres(tankCap?: string | number | null): number | null {
@@ -23,6 +27,18 @@ export function parseTankCapacityLitres(tankCap?: string | number | null): numbe
   return null;
 }
 
+export function formatInstalledStationTank(tankCap?: string | number | null): string {
+  const capLtr = parseTankCapacityLitres(tankCap);
+  if (!capLtr) return 'Unrecorded Tank';
+  const kl = Number((capLtr / 1000).toFixed(1));
+  return `${kl} KL Station Tank`;
+}
+
+/**
+ * Computes LPG replenishment quantity needed for a station's installed storage tank
+ * (typically 7.5 KL, 10 KL, or 20 KL underground/aboveground storage vessels),
+ * respecting physical tank ullage and reporting PESO 85% safe liquid fill space.
+ */
 export function recommendTanker(
   dailyBurnLtr: number,
   stockLtr: number,
@@ -30,28 +46,39 @@ export function recommendTanker(
   tankCap?: string | number | null,
 ): TankerRecommendation {
   const safeStock = Math.max(0, stockLtr);
-  const demandDeficitLtr = Math.max(0, dailyBurnLtr * coverDays - safeStock);
+  const demandDeficitLtr = Math.max(0, Math.round(dailyBurnLtr * coverDays - safeStock));
   const capacityLtr = parseTankCapacityLitres(tankCap);
-  const maxUllageLtr = capacityLtr !== null ? Math.max(0, capacityLtr - safeStock) : null;
-  const requiredVolumeLtr = maxUllageLtr !== null
-    ? Math.min(demandDeficitLtr, maxUllageLtr)
-    : demandDeficitLtr;
+  const installedTankLabel = formatInstalledStationTank(tankCap);
+  const availableUllageLtr = capacityLtr !== null ? Math.max(0, Math.round(capacityLtr - safeStock)) : null;
+  const safePesoFillLimitLtr =
+    capacityLtr !== null ? Math.max(0, Math.round(capacityLtr * 0.85 - safeStock)) : null;
 
-  if (requiredVolumeLtr === 0) {
-    return { requiredVolumeLtr: 0, tankerLabel: `No refill needed for ${coverDays}-day target` };
+  const ullageCapped = availableUllageLtr !== null && demandDeficitLtr > availableUllageLtr;
+  const requiredVolumeLtr =
+    availableUllageLtr !== null ? Math.min(demandDeficitLtr, availableUllageLtr) : demandDeficitLtr;
+
+  if (requiredVolumeLtr <= 0) {
+    return {
+      requiredVolumeLtr: 0,
+      tankerLabel: `No refill needed for ${coverDays}-day target`,
+      installedTankLabel,
+      installedTankCapacityLtr: capacityLtr,
+      availableUllageLtr,
+      safePesoFillLimitLtr,
+      ullageCapped: false,
+    };
   }
 
-  const fleetKl = [...productConfig.analytics.tankerFleetCapacitiesKl].sort((a, b) => a - b);
-  for (const sizeKl of fleetKl) {
-    if (requiredVolumeLtr <= sizeKl * 1000) {
-      return { requiredVolumeLtr, tankerLabel: `${sizeKl} KL tanker` };
-    }
-  }
+  const refillKl = (requiredVolumeLtr / 1000).toFixed(1);
+  const tankSuffix = capacityLtr !== null ? ` (${Number((capacityLtr / 1000).toFixed(1))} KL Tank)` : '';
 
-  const largestKl = fleetKl[fleetKl.length - 1] || 20;
-  const tankerCount = Math.ceil(requiredVolumeLtr / (largestKl * 1000));
   return {
     requiredVolumeLtr,
-    tankerLabel: `${largestKl} KL tanker${tankerCount > 1 ? ` × ${tankerCount}` : ''}`,
+    tankerLabel: `Refill ${refillKl} KL${tankSuffix}`,
+    installedTankLabel,
+    installedTankCapacityLtr: capacityLtr,
+    availableUllageLtr,
+    safePesoFillLimitLtr,
+    ullageCapped,
   };
 }

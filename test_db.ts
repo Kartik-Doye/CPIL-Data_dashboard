@@ -121,9 +121,9 @@ async function test() {
       console.log('     net start postgresql-x64-16');
       console.log('  (Replace 16 with your installed version: 14, 15, 16, or 17).');
     } else if (err.message && err.message.includes('password authentication failed')) {
-      console.log(`🔍 CAUSE: The password in "Analytical Dashboard/.env" does not match user "${config.user}".`);
+      console.log(`🔍 CAUSE: The password in ".env" does not match user "${config.user}".`);
       console.log('\n💡 HOW TO FIX:');
-      console.log('  1. Open the file "Analytical Dashboard/.env" in your editor (Notepad or VS Code).');
+      console.log('  1. Open ".env" in the project root in your editor (Notepad or VS Code).');
       console.log('  2. If your PostgreSQL user is "postgres", update:');
       console.log('        DB_USER=postgres');
       console.log('        BOT_READER_PASSWORD=your_actual_postgres_password');
@@ -134,7 +134,7 @@ async function test() {
       console.log('  Open pgAdmin or psql command line and run:');
       console.log(`     CREATE DATABASE ${config.database};`);
     } else {
-      console.log('💡 TIP: Check your settings in "Analytical Dashboard/.env" and verify PostgreSQL is installed.');
+      console.log('💡 TIP: Check your settings in ".env" and verify PostgreSQL is installed.');
     }
     console.log('========================================================');
   } finally {

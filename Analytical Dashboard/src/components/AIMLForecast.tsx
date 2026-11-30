@@ -1,15 +1,61 @@
-import React, { useState } from 'react';
-import { Sparkles, TrendingUp, CheckCircle, AlertCircle, Info, Calendar } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { Sparkles, TrendingUp, CheckCircle, AlertCircle, Info, Calendar, Download, Upload, LoaderCircle } from 'lucide-react';
 import { ForecastResult, StateForecast } from '../types';
 
 interface AIMLForecastProps {
   forecast: ForecastResult;
   stateForecasts?: StateForecast[];
+  rspElasticity?: import('../types').ExecutiveTelemetry['rsp_elasticity'];
   currentSale: number;
+  onRefreshTelemetry?: () => void;
 }
 
-export const AIMLForecast: React.FC<AIMLForecastProps> = ({ forecast, stateForecasts = [], currentSale }) => {
+export const AIMLForecast: React.FC<AIMLForecastProps> = ({
+  forecast,
+  stateForecasts = [],
+  rspElasticity,
+  currentSale,
+  onRefreshTelemetry,
+}) => {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [holidayUploading, setHolidayUploading] = useState(false);
+  const [holidayNotice, setHolidayNotice] = useState<{ text: string; ok: boolean } | null>(null);
+  const holidayInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleHolidayExcelSelected = (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.xlsx')) {
+      setHolidayNotice({ text: 'Please select an Excel (.xlsx) file for Holiday Calendar.', ok: false });
+      return;
+    }
+    setHolidayUploading(true);
+    setHolidayNotice(null);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const res = await fetch('/api/holidays/upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-go-gas-email-request': 'authorized-client',
+          },
+          body: JSON.stringify({ base64Data: String(reader.result || '') }),
+        });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload?.error || 'Failed to upload Holiday Calendar.');
+        setHolidayNotice({ text: payload.message || 'Holiday Calendar updated successfully.', ok: true });
+        onRefreshTelemetry?.();
+      } catch (err) {
+        setHolidayNotice({ text: err instanceof Error ? err.message : String(err), ok: false });
+      } finally {
+        setHolidayUploading(false);
+      }
+    };
+    reader.onerror = () => {
+      setHolidayNotice({ text: 'Could not read selected Excel file.', ok: false });
+      setHolidayUploading(false);
+    };
+    reader.readAsDataURL(file);
+  };
 
   if (!forecast || !forecast.forecast || forecast.forecast.length === 0) {
     return (
@@ -259,6 +305,74 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({ forecast, stateForec
         </div>
       </div>
 
+      {/* Editable Excel Holiday Calendar Control Strip (2026, 2027, & future years) */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+        <div className="flex items-start gap-2.5">
+          <div className="p-2 rounded-lg bg-orange-50 dark:bg-orange-500/10 text-orange-600 dark:text-orange-400 border border-orange-200 dark:border-orange-500/20 shrink-0">
+            <Calendar className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+              <span>Editable Holiday &amp; Festival Excel Calendar</span>
+              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-orange-50 dark:bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-500/30">
+                {forecast.holiday_calendar_meta?.source_file || 'Holiday Calendar.xlsx'} •{' '}
+                {forecast.holiday_calendar_meta?.total_holidays ?? 0} Dates (
+                {forecast.holiday_calendar_meta?.years_covered?.join(', ') || '2026–2027'})
+              </span>
+            </div>
+            <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+              Edit <code className="font-mono">Holiday Calendar.xlsx</code> in the project folder for 2027+ holiday shifts (auto-reloads on save), or download/upload the Excel sheet right here.
+            </p>
+            {holidayNotice && (
+              <p className={`mt-1 font-semibold ${holidayNotice.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                {holidayNotice.text}
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <a
+            href="/api/holidays/download"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-semibold transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download Excel</span>
+          </a>
+          <input
+            ref={holidayInputRef}
+            type="file"
+            accept=".xlsx"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleHolidayExcelSelected(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            disabled={holidayUploading}
+            onClick={() => holidayInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:bg-slate-500 text-white font-semibold transition-colors cursor-pointer shadow-2xs"
+          >
+            {holidayUploading ? <LoaderCircle className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+            <span>{holidayUploading ? 'Uploading…' : 'Upload Holiday Excel'}</span>
+          </button>
+        </div>
+      </div>
+
+      {forecast.operational_adjustment && (
+        <div className="bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-500/30 rounded-xl p-4 text-xs text-indigo-950 dark:text-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <strong>Live Station Status Forecast Adjustment:</strong> {forecast.operational_adjustment.summary}
+          </div>
+          <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300 shrink-0">
+            Day-1 Shift: {forecast.operational_adjustment.day1_adjustment_litres > 0 ? '+' : ''}
+            {exactLitres(forecast.operational_adjustment.day1_adjustment_litres)} L
+          </span>
+        </div>
+      )}
+
       {festivalForecasts.length > 0 && (
         <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-500/40 rounded-xl p-4 text-xs text-amber-900 dark:text-amber-100">
           <strong>Festival dates in forecast:</strong>{' '}
@@ -389,6 +503,7 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({ forecast, stateForec
                   <th className="py-3 px-3 text-right">Actual − Pred</th>
                   <th className="py-3 px-3 text-right">Error (%)</th>
                   <th className="py-3 px-3">Closest Model</th>
+                  <th className="py-3 px-3 min-w-48">Reason</th>
                   <th className="py-3 px-3">Adaptive Learning &amp; Diagnostic Context</th>
                 </tr>
               </thead>
@@ -452,6 +567,11 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({ forecast, stateForec
                           {exactLitres(outcome.closest_model_prediction)} L
                         </div>
                       </td>
+                      <td className="py-3 px-3 min-w-48 align-top">
+                        <span className="inline-flex rounded-md border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/30 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                          {outcome.reason}
+                        </span>
+                      </td>
                       <td className="py-3 px-3 min-w-64 text-slate-600 dark:text-slate-400">
                         {outcome.adaptive_correction_litres !== undefined && outcome.adaptive_correction_litres !== 0 && (
                           <div className="mb-1 text-[11px] font-mono font-semibold text-emerald-700 dark:text-emerald-400">
@@ -467,6 +587,142 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({ forecast, stateForec
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Weekly Forecast vs Actual Accuracy Trend */}
+      {forecast.weekly_accuracy && forecast.weekly_accuracy.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xs space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <TrendingUp className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>Weekly Forecast vs Actual Accuracy Progression</span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Tracks week-by-week leak-free ensemble predictions against actual network sales so you can verify whether forecast accuracy is improving over time.
+              </p>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-600 dark:text-slate-400 font-semibold border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-2.5 px-3">Week Window</th>
+                  <th className="py-2.5 px-3 text-center">Days</th>
+                  <th className="py-2.5 px-3 text-right">Actual Volume (L)</th>
+                  <th className="py-2.5 px-3 text-right">Predicted Volume (L)</th>
+                  <th className="py-2.5 px-3 text-right">Weekly WAPE</th>
+                  <th className="py-2.5 px-3 text-right">Bias</th>
+                  <th className="py-2.5 px-3">Weekly Accuracy</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 font-mono">
+                {forecast.weekly_accuracy.map((wk) => (
+                  <tr key={wk.start_date} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="py-2 px-3 font-sans font-semibold text-slate-900 dark:text-white">{wk.week_label}</td>
+                    <td className="py-2 px-3 text-center text-slate-500">{wk.scored_days}d</td>
+                    <td className="py-2 px-3 text-right font-bold text-slate-900 dark:text-white">
+                      {wk.actual_litres.toLocaleString('en-IN')} L
+                    </td>
+                    <td className="py-2 px-3 text-right text-indigo-600 dark:text-indigo-300 font-semibold">
+                      {wk.predicted_litres.toLocaleString('en-IN')} L
+                    </td>
+                    <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300">{wk.wape_pct.toFixed(1)}%</td>
+                    <td className={`py-2 px-3 text-right font-semibold ${wk.bias_pct > 2 ? 'text-rose-500' : wk.bias_pct < -2 ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                      {wk.bias_pct > 0 ? '+' : ''}{wk.bias_pct.toFixed(1)}%
+                    </td>
+                    <td className="py-2 px-3">
+                      <div className="flex items-center gap-2">
+                        <div className="w-24 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${wk.accuracy_pct >= 93 ? 'bg-emerald-500' : wk.accuracy_pct >= 88 ? 'bg-indigo-500' : 'bg-amber-500'}`}
+                            style={{ width: `${Math.min(100, Math.max(5, wk.accuracy_pct))}%` }}
+                          />
+                        </div>
+                        <span className="font-bold text-emerald-600 dark:text-emerald-400">{wk.accuracy_pct}%</span>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Automated RSP Change-Impact & Price-Elasticity Analyzer */}
+      {rspElasticity && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xs space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Info className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Automated RSP Rate-Change Impact &amp; Price-Elasticity Analyzer</span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {rspElasticity.narrative}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono shrink-0">
+              <div className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] text-slate-500 block font-sans">Latest Nominal RSP</span>
+                <span className="font-bold text-slate-900 dark:text-white">₹{rspElasticity.latest_network_rsp.toFixed(2)}/L</span>
+              </div>
+              <div className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] text-slate-500 block font-sans">30d Net Rate Shift</span>
+                <span className={`font-bold ${rspElasticity.rsp_30d_delta > 0 ? 'text-amber-600 dark:text-amber-400' : rspElasticity.rsp_30d_delta < 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-300'}`}>
+                  {rspElasticity.rsp_30d_delta >= 0 ? '+' : ''}₹{rspElasticity.rsp_30d_delta.toFixed(2)}/L
+                </span>
+              </div>
+              {rspElasticity.median_elasticity !== null && (
+                <div className="px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-700">
+                  <span className="text-[10px] text-indigo-600 dark:text-indigo-400 block font-sans">Price Elasticity (ε)</span>
+                  <span className="font-bold text-indigo-800 dark:text-indigo-300">{rspElasticity.median_elasticity}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {rspElasticity.events.length > 0 && (
+            <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 dark:bg-slate-950/70 text-slate-600 dark:text-slate-400 font-semibold border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2 px-3">Date</th>
+                    <th className="py-2 px-3">Scope</th>
+                    <th className="py-2 px-3 text-right">Old → New RSP</th>
+                    <th className="py-2 px-3 text-right">Rate Δ</th>
+                    <th className="py-2 px-3 text-right">Pre-7d Avg</th>
+                    <th className="py-2 px-3 text-right">Post-7d Avg</th>
+                    <th className="py-2 px-3 text-right">Volume Shift</th>
+                    <th className="py-2 px-3 text-right">Elasticity (ε)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 font-mono">
+                  {rspElasticity.events.slice(0, 8).map((ev, i) => (
+                    <tr key={`${ev.scope}-${ev.date}-${i}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">{ev.date}</td>
+                      <td className="py-2 px-3 font-sans font-semibold text-indigo-600 dark:text-indigo-400">{ev.scope}</td>
+                      <td className="py-2 px-3 text-right">₹{ev.old_rsp.toFixed(2)} → ₹{ev.new_rsp.toFixed(2)}</td>
+                      <td className={`py-2 px-3 text-right font-bold ${ev.delta_rsp > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                        {ev.delta_rsp > 0 ? '+' : ''}₹{ev.delta_rsp.toFixed(2)} ({ev.pct_rsp_change > 0 ? '+' : ''}{ev.pct_rsp_change}%)
+                      </td>
+                      <td className="py-2 px-3 text-right">{ev.pre_7d_avg_qty.toLocaleString('en-IN')} L/d</td>
+                      <td className="py-2 px-3 text-right">{ev.post_7d_avg_qty.toLocaleString('en-IN')} L/d</td>
+                      <td className={`py-2 px-3 text-right font-bold ${ev.volume_change_pct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                        {ev.volume_change_pct >= 0 ? '+' : ''}{ev.volume_change_pct}%
+                      </td>
+                      <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300">
+                        {ev.implied_elasticity !== null ? ev.implied_elasticity.toFixed(2) : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

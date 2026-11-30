@@ -57,6 +57,12 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({ isOpen, onClose })
   const [broadcastResult, setBroadcastResult] = useState<{ message: string; success: boolean } | null>(null);
   const [activeTab, setActiveTab] = useState<'portal' | 'logs'>('portal');
   const [logs, setLogs] = useState<WhatsAppLog[]>([]);
+  const [socketHealthInfo, setSocketHealthInfo] = useState<{
+    socketState?: string;
+    socketHealthy?: boolean;
+    lastSocketHealthyAt?: string;
+    hasSavedSession?: boolean;
+  }>({});
   const unsupportedLoginPage = useRef(false);
   const connectionErrorActive = useRef(false);
 
@@ -83,6 +89,12 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({ isOpen, onClose })
         );
         if (data.dailyMessageText) setMessage(data.dailyMessageText);
         if (data.scheduledTime) setScheduledTime(data.scheduledTime);
+        setSocketHealthInfo({
+          socketState: data.socketState,
+          socketHealthy: data.socketHealthy,
+          lastSocketHealthyAt: data.lastSocketHealthyAt,
+          hasSavedSession: data.hasSavedSession,
+        });
         const error = data.connectionError || '';
         updateConnectionError(error);
         if (data.connectionStatus) setStatus(data.connectionStatus);
@@ -148,6 +160,12 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({ isOpen, onClose })
           if (!data) return;
           const error = data.connectionError || '';
           updateConnectionError(error);
+          setSocketHealthInfo({
+            socketState: data.socketState,
+            socketHealthy: data.socketHealthy,
+            lastSocketHealthyAt: data.lastSocketHealthyAt,
+            hasSavedSession: data.hasSavedSession,
+          });
           if (data.connectionStatus) {
             setStatus(data.connectionStatus);
             if (data.connectionStatus === 'Ready') {
@@ -162,7 +180,7 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({ isOpen, onClose })
           }
         })
         .catch(() => {});
-    }, 3000);
+    }, 10_000);
 
     return () => {
       clearInterval(statusPoll);
@@ -430,6 +448,30 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({ isOpen, onClose })
                     <Clock className="w-3 h-3 text-orange-400" />
                     <span>Daily Schedule: <strong>{scheduledTime}</strong></span>
                   </p>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {status === 'Ready' ? (
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border ${
+                          socketHealthInfo.socketHealthy !== false
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                            : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700'
+                        }`}
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        <span>
+                          Socket: {socketHealthInfo.socketState || 'CONNECTED'}
+                          {socketHealthInfo.lastSocketHealthyAt
+                            ? ` • Active ${new Date(socketHealthInfo.lastSocketHealthyAt).toLocaleTimeString()}`
+                            : ''}
+                        </span>
+                      </span>
+                    ) : socketHealthInfo.hasSavedSession ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700">
+                        <Smartphone className="w-3 h-3" />
+                        <span>Saved Device Profile Present (Auto-Restores on Boot)</span>
+                      </span>
+                    ) : null}
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -500,6 +542,11 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({ isOpen, onClose })
 
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
                         Open WhatsApp on your mobile phone &gt; <strong>Linked Devices</strong> &gt; <strong>Link a Device</strong> and scan this code.
+                        {socketHealthInfo.hasSavedSession && (
+                          <span className="block mt-1 text-amber-700 dark:text-amber-400 font-medium">
+                            Note: Your earlier session from Nov 25 expired on WhatsApp&apos;s servers (your phone may still list that old inactive Chrome entry — you can remove the old entry on your phone and scan this fresh QR once).
+                          </span>
+                        )}
                       </p>
                     </>
                   ) : (

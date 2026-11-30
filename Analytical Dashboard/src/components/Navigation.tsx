@@ -21,6 +21,7 @@ import {
 
 export type ReportTab =
   | 'master'
+  | 'ai_advisor'
   | 'briefing'
   | 'dispatch'
   | 'period_compare'
@@ -71,6 +72,15 @@ export const Navigation: React.FC<NavigationProps> = ({
       shortLabel: 'Overview',
       icon: <LayoutDashboard className="w-4 h-4" />,
       category: 'Executive',
+    },
+    {
+      id: 'ai_advisor',
+      label: 'AI Decision & Potential Advisor',
+      shortLabel: 'AI Advisor',
+      icon: <Sparkles className="w-4 h-4 text-orange-600 dark:text-orange-400" />,
+      category: 'Executive',
+      badge: 'Proof-Backed',
+      badgeColor: 'text-orange-700 dark:text-orange-300 bg-orange-50 dark:bg-orange-950/40 border-orange-200 dark:border-orange-500/30',
     },
     {
       id: 'briefing',

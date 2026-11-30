@@ -164,6 +164,7 @@ test('explains recent forecast misses using actual outcomes and model comparison
   assert.equal(result.recent_forecast_outcomes?.[0].difference, 50);
   assert.equal(result.recent_forecast_outcomes?.[0].difference_pct, 50);
   assert.equal(result.recent_forecast_outcomes?.[0].closest_model, 'linear');
+  assert.equal(result.recent_forecast_outcomes?.[0].reason, 'Stock or supply issue');
   assert.match(result.recent_forecast_outcomes?.[0].explanation || '', /overforecast by 50\.0%/);
   assert.match(result.recent_forecast_outcomes?.[0].explanation || '', /Supply interruption reported/);
   assert.match(result.recent_forecast_outcomes?.[0].explanation || '', /Sample Station \(ST001\) sold 50 L below its prior 7-day average/);

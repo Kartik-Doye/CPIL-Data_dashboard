@@ -1,25 +1,26 @@
 import fs from 'fs';
 import dotenv from 'dotenv';
 import path from 'path';
+import { fileURLToPath } from 'node:url';
 import productConfig from '../../../product-config.json';
 
-function loadEnvFile(filePath: string, overrideKeys: ReadonlySet<string> = new Set()) {
+const PROJECT_ROOT_ENV_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../.env',
+);
+
+function loadEnvFile(filePath: string) {
   if (!fs.existsSync(filePath)) return;
   const entries = dotenv.parse(fs.readFileSync(filePath));
   for (const [key, value] of Object.entries(entries)) {
-    if (overrideKeys.has(key) || (!process.env[key]?.trim() && value.trim())) {
+    if (!process.env[key]?.trim() && value.trim()) {
       process.env[key] = value;
     }
   }
 }
 
-loadEnvFile(path.resolve(process.cwd(), 'Analytical Dashboard', '.env'));
-loadEnvFile(path.resolve(process.cwd(), '.env'));
-loadEnvFile(path.resolve(process.cwd(), 'Manual Work', '.env'));
-loadEnvFile(
-  path.resolve(process.cwd(), '.env'),
-  new Set(['WHATSAPP_CRON_EXPRESSION', 'WHATSAPP_SCHEDULE_LABEL', 'EMAIL_CRON_EXPRESSION', 'EMAIL_SCHEDULE_LABEL']),
-);
+// Single source of truth: project-root .env
+loadEnvFile(PROJECT_ROOT_ENV_PATH);
 
 export const PRODUCT_CONFIG = productConfig;
 export const DB_HOST = process.env.DB_HOST || productConfig.database.host;

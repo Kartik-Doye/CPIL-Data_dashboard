@@ -13,15 +13,15 @@ import pandas as pd
 import psycopg2
 from dotenv import load_dotenv
 
-# Load .env
+# Single source of truth: project-root .env
 _this_dir = os.path.dirname(os.path.abspath(__file__))
-load_dotenv(os.path.join(_this_dir, ".env"))
-load_dotenv()
+_root_env = os.path.abspath(os.path.join(_this_dir, "..", ".env"))
+load_dotenv(_root_env)
 
 DB_HOST = os.environ.get("DB_HOST", "localhost")
 DB_PORT = int(os.environ.get("DB_PORT", "5432"))
 DB_NAME = os.environ.get("DB_NAME", "sale_alds")
-DB_USER = os.environ.get("DB_USER", "bot_loader")
+DB_USER = os.environ.get("BOT_LOADER_USER") or "bot_loader"
 DB_PASSWORD = os.environ.get("BOT_LOADER_PASSWORD", "")
 DEFAULT_FILE = os.environ.get("SALE_FILE", "sale.xlsx")
 
@@ -43,7 +43,7 @@ def process_file(file_path, dry_run=False):
         return False
 
     if not DB_PASSWORD:
-        log("[FAILED] BOT_LOADER_PASSWORD is not set in Manual Work/.env")
+        log("[FAILED] BOT_LOADER_PASSWORD is not set in .env")
         return False
 
     try:

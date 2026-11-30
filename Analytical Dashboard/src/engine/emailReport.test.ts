@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Readable } from 'node:stream';
 import ExcelJS from 'exceljs';
-import { buildExecutiveEmail, buildStationWorkbook } from './emailReport.js';
+import { buildExecutiveEmail, buildStationWorkbook, getEmailConfigStatus, readEmailConfig } from './emailReport.js';
 
 test('builds a concise executive email with the same WhatsApp-ready sections', () => {
   const { subject, text, html } = buildExecutiveEmail({
@@ -40,10 +40,17 @@ test('builds a concise executive email with the same WhatsApp-ready sections', (
   assert.equal((text.match(/•/g) || []).length, 9);
   assert.match(html, /src="cid:company-logo"/);
   assert.match(html, /alt="Confidence Group"/);
+  assert.match(html, /<th[^>]*>Metric \/ Action<\/th>/);
+  assert.match(html, /<th[^>]*>Details<\/th>/);
   assert.match(html, /<h2[^>]*color:#15803d[^>]*>🟢 PERFORMANCE<\/h2>/);
   assert.match(html, /<h2[^>]*color:#1d4ed8[^>]*>🔵 NEXT-DAY FORECAST — 06 Nov 2026<\/h2>/);
   assert.match(html, /<strong style="color:#15803d">3,42,850\.00 L<\/strong>/);
   assert.match(html, /<strong style="color:#1d4ed8">6\.8%<\/strong>/);
+  assert.match(html, /Forecast for 06 Nov 2026/);
+  assert.match(html, /3,48,200\.00 L/);
+  assert.match(html, /3,20,000\.00 L–3,75,000\.00 L/);
+  assert.match(html, /Thanks,<\/p><p[^>]*><img src="cid:kartik-signature"/);
+  assert.match(text, /\n\nThanks,\n$/);
   assert.doesNotMatch(text, /stockout risk \(under three days\)/);
 });
 
@@ -135,4 +142,38 @@ test('builds a filterable station workbook with proposed owners and actions', as
   assert.equal(stateSheet.rowCount, 3);
   assert.equal(tmSheet.rowCount, 3);
   assert.equal(dispatchSheet.rowCount, 3);
+});
+
+test('parses and validates CC email addresses alongside To recipients', () => {
+  const prevSender = process.env.REPORT_SENDER_EMAIL;
+  const prevTo = process.env.REPORT_RECIPIENT_EMAILS;
+  const prevCc = process.env.REPORT_CC_EMAILS;
+  const prevPass = process.env.REPORT_SENDER_APP_PASSWORD;
+
+  try {
+    process.env.REPORT_SENDER_EMAIL = 'ops@gogas.com';
+    process.env.REPORT_RECIPIENT_EMAILS = 'cmd@gogas.com';
+    process.env.REPORT_CC_EMAILS = 'statehead@gogas.com, audit@gogas.com';
+    process.env.REPORT_SENDER_APP_PASSWORD = 'abcd efgh ijkl mnop';
+
+    const status = getEmailConfigStatus();
+    assert.equal(status.configured, true);
+    assert.equal(status.ccCount, 2);
+    assert.equal(status.ccEmails, 'statehead@gogas.com, audit@gogas.com');
+
+    const cfg = readEmailConfig();
+    assert.deepEqual(cfg.cc, ['statehead@gogas.com', 'audit@gogas.com']);
+
+    process.env.REPORT_CC_EMAILS = 'not-an-email';
+    assert.throws(() => readEmailConfig(), /invalid sender, recipient, or CC address/);
+  } finally {
+    if (prevSender === undefined) delete process.env.REPORT_SENDER_EMAIL;
+    else process.env.REPORT_SENDER_EMAIL = prevSender;
+    if (prevTo === undefined) delete process.env.REPORT_RECIPIENT_EMAILS;
+    else process.env.REPORT_RECIPIENT_EMAILS = prevTo;
+    if (prevCc === undefined) delete process.env.REPORT_CC_EMAILS;
+    else process.env.REPORT_CC_EMAILS = prevCc;
+    if (prevPass === undefined) delete process.env.REPORT_SENDER_APP_PASSWORD;
+    else process.env.REPORT_SENDER_APP_PASSWORD = prevPass;
+  }
 });

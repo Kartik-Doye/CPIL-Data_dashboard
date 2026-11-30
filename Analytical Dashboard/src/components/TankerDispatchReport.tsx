@@ -11,6 +11,7 @@ import {
 import { StationRecord, ExecutiveTelemetry } from '../types';
 import { fmtQty, escapeCsvCell } from '../engine/formatting';
 import { recommendTanker } from '../engine/tanker';
+import { predictStation7dAndDryOut } from '../engine/stationForecast';
 import productConfig from '../../../product-config.json';
 
 type ActionStatus =
@@ -133,7 +134,13 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
       const targetDays = productConfig.analytics.targetCoverDays;
       const burn3Day = dailyBurn * targetDays;
       const currentStock = s.closing_dip_in_ltr || s.closing_dip || 0;
-      const { requiredVolumeLtr, tankerLabel: recommendedTanker } = recommendTanker(dailyBurn, currentStock, targetDays, s.tank_cap);
+      const rec = recommendTanker(dailyBurn, currentStock, targetDays, s.tank_cap);
+      const dryOut = s.expected_dryout_label
+        ? {
+            smart_days_left: s.smart_days_left ?? s.days_left,
+            expected_dryout_label: s.expected_dryout_label,
+          }
+        : predictStation7dAndDryOut(telemetry.date, currentStock, dailyBurn, s.recent_7d_sales);
 
       let urgency: 'Critical' | 'Warning' | 'Standby' = 'Warning';
       if (s.days_left < productConfig.analytics.stockoutCriticalDays || s.sale_qty === 0 || /stock/i.test(s.remark || '')) {
@@ -149,8 +156,12 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
         dailyBurn,
         burn3Day,
         currentStock,
-        recommendedTanker,
-        recommendedVolumeLtr: requiredVolumeLtr,
+        installedTankLabel: rec.installedTankLabel,
+        availableUllageLtr: rec.availableUllageLtr,
+        recommendedTanker: rec.tankerLabel,
+        recommendedVolumeLtr: rec.requiredVolumeLtr,
+        smartDaysLeft: dryOut.smart_days_left,
+        expectedDryoutLabel: dryOut.expected_dryout_label,
         urgency,
       };
     })
@@ -186,9 +197,9 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
       const owner = c.station.tm && c.station.tm !== 'No TM' ? ` | TM: ${c.station.tm}` : '';
       return (
         `${i + 1}. *${c.station.alds_name}* (${c.station.erp_code}) - ${c.station.state}${owner}\n` +
-        `   Stock: ${exactLitres(c.currentStock)} L | Burn: ${exactLitres(c.dailyBurn)} L/d\n` +
-        `   Coverage: *${c.station.days_left.toFixed(1)} Days* ${badge}\n` +
-        `   Dispatch: *${c.recommendedTanker}* (~${exactLitres(c.recommendedVolumeLtr)} L)`
+        `   Installed Tank: ${c.station.tank_cap || '10 KL'} | Dip: ${exactLitres(c.currentStock)} L${c.availableUllageLtr !== null ? ` (Ullage: ${exactLitres(c.availableUllageLtr)} L)` : ''}\n` +
+        `   Burn: ${exactLitres(c.dailyBurn)} L/d | Dry-Out: *${c.expectedDryoutLabel}* (${c.smartDaysLeft.toFixed(1)}d) ${badge}\n` +
+        `   Replenish: *${c.recommendedTanker}* (~${exactLitres(c.recommendedVolumeLtr)} L)`
       );
     };
 
@@ -311,10 +322,10 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
               </div>
               <div>
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Report 32: Tanker Replenishment Dispatch Generator
+                  Report 32: Station Storage Tank Replenishment &amp; Dry-Out Shift Planner
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Estimates litres needed to reach three days of cover, then selects the smallest available 7.5 KL, 10 KL, or 20 KL company tanker. Confirm tank ullage before dispatch.
+                  Calculates LPG refill required for each station&apos;s installed storage tank (7.5 KL, 10 KL, or 20 KL), capped at physical tank ullage, with weekday-aware expected dry-out day &amp; shift.
                 </p>
               </div>
             </div>
@@ -487,10 +498,10 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
                 <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>Urgency</th>
                 <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>Station Code & Name</th>
                 <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>State & TM</th>
-                <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'} text-right`}>Closing Dip</th>
+                <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'} text-right`}>Tank &amp; Dip</th>
                 <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'} text-right`}>Daily Burn</th>
-                <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'} text-right`}>Days Left</th>
-                <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>Recommended Tanker</th>
+                <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>Expected Dry-Out Shift</th>
+                <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>Refill &amp; Tank Ullage</th>
                 <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>Closed-Loop Action &amp; ETA</th>
                 <th className={`px-4 ${isCompact ? 'py-2' : 'py-3'}`}>Operational Remark</th>
               </tr>
@@ -541,17 +552,22 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">{d.station.tm}</div>
                       </td>
 
-                      <td className={`px-4 ${isCompact ? 'py-1.5' : 'py-2.5'} text-right font-mono font-semibold`}>
-                        {fmtQty(d.currentStock)} L
+                      <td className={`px-4 ${isCompact ? 'py-1.5' : 'py-2.5'} text-right font-mono`}>
+                        <div className="font-semibold text-slate-900 dark:text-white">{fmtQty(d.currentStock)} L</div>
+                        <div className="text-[10px] text-slate-500">{d.installedTankLabel}</div>
                       </td>
 
                       <td className={`px-4 ${isCompact ? 'py-1.5' : 'py-2.5'} text-right font-mono`}>
                         {fmtQty(d.dailyBurn)} L/d
                       </td>
 
-                      <td className={`px-4 ${isCompact ? 'py-1.5' : 'py-2.5'} text-right font-mono font-bold ${d.station.days_left < 1.5 ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'
-                        }`}>
-                        {d.station.days_left} d
+                      <td className={`px-4 ${isCompact ? 'py-1.5' : 'py-2.5'} font-mono`}>
+                        <div className={`font-bold ${d.smartDaysLeft < 1.5 ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                          {d.expectedDryoutLabel}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {d.smartDaysLeft}d weekday-adj ({d.station.days_left}d flat)
+                        </div>
                       </td>
 
                       <td className={`px-4 ${isCompact ? 'py-1.5' : 'py-2.5'}`}>
@@ -560,7 +576,8 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
                           {d.recommendedTanker}
                         </span>
                         <div className="text-[10px] text-slate-500 mt-1">
-                          Estimated fill: {exactLitres(d.recommendedVolumeLtr)} L
+                          Need: {exactLitres(d.recommendedVolumeLtr)} L
+                          {d.availableUllageLtr !== null ? ` • Ullage: ${exactLitres(d.availableUllageLtr)} L` : ''}
                         </div>
                       </td>
 

@@ -377,25 +377,61 @@ export function buildExecutiveEmail(telemetry: ExecutiveEmailTelemetry) {
     ['🔴 *TODAY’S ACTIONS*', '#b91c1c'],
     ['🔵 *NEXT-DAY FORECAST —', '#1d4ed8'],
   ]);
-  let emphasisColor = '#1d4ed8';
-  const htmlBody = briefing.text.split('\n').map((line, index) => {
+  const renderInline = (value: string, color: string) => escapeHtml(value).replace(
+    /\*([^*]+)\*/g,
+    `<strong style="color:${color}">$1</strong>`,
+  );
+  const lines = briefing.text.split('\n');
+  const htmlParts: string[] = [];
+  let sectionColor = '#1d4ed8';
+  let sectionRows: string[] = [];
+  const flushSectionRows = () => {
+    if (sectionRows.length === 0) return;
+    htmlParts.push(`
+      <table role="presentation" style="width:100%;border-collapse:collapse;font-size:13px;margin:0 0 16px">
+        <thead><tr style="background:#f1f5f9;text-align:left">
+          <th style="width:30%;padding:8px;border:1px solid #cbd5e1">Metric / Action</th>
+          <th style="padding:8px;border:1px solid #cbd5e1">Details</th>
+        </tr></thead>
+        <tbody>${sectionRows.join('')}</tbody>
+      </table>
+    `);
+    sectionRows = [];
+  };
+  lines.forEach((line, index) => {
     const headingColor = [...sectionHeadingColors].find(([heading]) =>
       heading.endsWith('*') ? line === heading : line.startsWith(heading),
     )?.[1];
-    if (headingColor) emphasisColor = headingColor;
-    const escapedLine = escapeHtml(line).replace(
-      /\*([^*]+)\*/g,
-      `<strong style="color:${emphasisColor}">$1</strong>`,
-    );
     if (index === 0) {
-      return `<h1 style="margin:0 0 18px;font-size:20px;color:#0f172a">${escapedLine}</h1>`;
+      htmlParts.push(`<h1 style="margin:0 0 18px;font-size:20px;color:#0f172a">${renderInline(line, '#0f172a')}</h1>`);
+      return;
     }
-    if (!line) return '<div style="height:6px"></div>';
     if (headingColor) {
-      return `<h2 style="margin:18px 0 6px;font-size:13px;color:${headingColor}">${escapedLine.replace(/<\/?strong(?:\s+style="[^"]*")?>/g, '')}</h2>`;
+      flushSectionRows();
+      sectionColor = headingColor;
+      htmlParts.push(`<h2 style="margin:18px 0 6px;font-size:13px;color:${headingColor}">${escapeHtml(line.replace(/\*/g, ''))}</h2>`);
+      return;
     }
-    return `<p style="margin:8px 0">${escapedLine}</p>`;
-  }).join('');
+    if (!line.trim()) {
+      flushSectionRows();
+      return;
+    }
+
+    const marker = line[0] === '•' || line[0] === '▸' ? line[0] : '';
+    const content = marker ? line.slice(1).trim() : line;
+    const separator = content.indexOf(':');
+    const metric = separator > 0
+      ? content.slice(0, separator).trim()
+      : marker === '•' ? 'Action' : 'Details';
+    const details = separator > 0 ? content.slice(separator + 1).trim() : content;
+    sectionRows.push(`
+      <tr>
+        <td style="vertical-align:top;padding:7px 8px;border:1px solid #e2e8f0;font-weight:bold">${renderInline(metric, sectionColor)}</td>
+        <td style="vertical-align:top;padding:7px 8px;border:1px solid #e2e8f0">${renderInline(details, sectionColor)}</td>
+      </tr>
+    `);
+  });
+  flushSectionRows();
 
   const statesSummary = telemetry.states_summary
     ?? (telemetry.all_stations && telemetry.all_stations.length > 0
@@ -474,8 +510,8 @@ export function buildExecutiveEmail(telemetry: ExecutiveEmailTelemetry) {
 
   return {
     subject: `GO Gas Daily Operations Brief | ${reportDate}`,
-    text: briefing.text,
-    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlBody}${stateTableHtml}${tmTableHtml}</div>`,
+    text: `${briefing.text}\n\nThanks,\n`,
+    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlParts.join('')}${stateTableHtml}${tmTableHtml}<p style="margin:24px 0 8px">Thanks,</p><p style="margin:0"><img src="cid:kartik-signature" alt="Kartik Doye email signature" width="416" style="display:block;width:416px;max-width:100%;height:auto"></p></div>`,
   };
 }
 
@@ -487,6 +523,7 @@ const EMAIL_RUNTIME_SETTINGS_PATH = path.resolve(
 export interface RuntimeEmailConfig {
   senderEmail?: string;
   recipientEmails?: string;
+  ccEmails?: string;
   appPassword?: string;
 }
 
@@ -517,6 +554,7 @@ export function saveRuntimeEmailConfig(cfg: RuntimeEmailConfig): void {
   current.email_config = {
     senderEmail: cfg.senderEmail !== undefined ? cfg.senderEmail.trim() : existing.senderEmail || '',
     recipientEmails: cfg.recipientEmails !== undefined ? cfg.recipientEmails.trim() : existing.recipientEmails || '',
+    ccEmails: cfg.ccEmails !== undefined ? cfg.ccEmails.trim() : existing.ccEmails || '',
     appPassword: cfg.appPassword ? cfg.appPassword.replace(/\s/g, '') : existing.appPassword || '',
   };
   fs.writeFileSync(EMAIL_RUNTIME_SETTINGS_PATH, JSON.stringify(current, null, 2), 'utf-8');
@@ -527,12 +565,20 @@ export function getEmailConfigStatus() {
   const sender = (disk.senderEmail || process.env.REPORT_SENDER_EMAIL || process.env.SMTP_USER || '').trim();
   const recipientsRaw = (disk.recipientEmails || process.env.REPORT_RECIPIENT_EMAILS || process.env.SMTP_TO || '').trim();
   const recipients = recipientsRaw.split(',').map((e) => e.trim()).filter(Boolean);
+  const ccRaw = (
+    disk.ccEmails !== undefined
+      ? disk.ccEmails
+      : process.env.REPORT_CC_EMAILS || process.env.SMTP_CC || ''
+  ).trim();
+  const ccList = ccRaw.split(',').map((e) => e.trim()).filter(Boolean);
   const hasPassword = Boolean((disk.appPassword || process.env.REPORT_SENDER_APP_PASSWORD || process.env.SMTP_PASS || '').replace(/\s/g, ''));
   return {
     configured: Boolean(sender && recipients.length > 0 && hasPassword),
     senderEmail: sender,
     recipientEmails: recipients.join(', '),
     recipientCount: recipients.length,
+    ccEmails: ccList.join(', '),
+    ccCount: ccList.length,
     hasPassword,
   };
 }
@@ -541,31 +587,38 @@ export function isEmailConfigured(): boolean {
   return getEmailConfigStatus().configured;
 }
 
-function readEmailConfig() {
+export function readEmailConfig() {
   const disk = readDiskEmailConfig();
   const sender = (disk.senderEmail || process.env.REPORT_SENDER_EMAIL || process.env.SMTP_USER)?.trim();
   const recipients = (disk.recipientEmails || process.env.REPORT_RECIPIENT_EMAILS || process.env.SMTP_TO)
     ?.split(',')
     .map((email) => email.trim())
     .filter(Boolean);
+  const ccSource = disk.ccEmails !== undefined
+    ? disk.ccEmails
+    : process.env.REPORT_CC_EMAILS || process.env.SMTP_CC || '';
+  const cc = ccSource
+    .split(',')
+    .map((email) => email.trim())
+    .filter(Boolean);
   const password = (disk.appPassword || process.env.REPORT_SENDER_APP_PASSWORD || process.env.SMTP_PASS)?.replace(/\s/g, '');
 
   if (!sender || !recipients?.length || !password) {
     throw new Error(
-      'Email is not configured. Configure Sender Gmail, App Password, and Recipients in the Morning Briefing panel (or in .env).',
+      'Email is not configured. Configure Sender Gmail, 16-char Gmail App Password, and Recipients in the Morning Briefing panel (or in .env).',
     );
   }
 
-  const addresses = [sender, ...recipients];
+  const addresses = [sender, ...recipients, ...cc];
   if (addresses.some((email) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
-    throw new Error('Email configuration contains an invalid sender or recipient address.');
+    throw new Error('Email configuration contains an invalid sender, recipient, or CC address.');
   }
 
-  return { sender, recipients, password };
+  return { sender, recipients, cc, password };
 }
 
 export async function sendExecutiveBriefing(telemetry: ExecutiveTelemetry) {
-  const { sender, recipients, password } = readEmailConfig();
+  const { sender, recipients, cc, password } = readEmailConfig();
   const email = buildExecutiveEmail(telemetry);
   const transporter = nodemailer.createTransport({
     service: 'gmail',
@@ -575,11 +628,16 @@ export async function sendExecutiveBriefing(telemetry: ExecutiveTelemetry) {
   await transporter.sendMail({
     from: `"GO Gas Operations Desk" <${sender}>`,
     to: recipients,
+    ...(cc.length > 0 ? { cc } : {}),
     ...email,
     attachments: [{
       filename: 'company_logo.jpeg',
       path: fileURLToPath(new URL('../../company_logo.jpeg', import.meta.url)),
       cid: 'company-logo',
+    }, {
+      filename: 'email_signature.png',
+      path: fileURLToPath(new URL('../../email_signature.png', import.meta.url)),
+      cid: 'kartik-signature',
     }, {
       filename: `GO-Gas-Station-Detail-${telemetry.date}.xlsx`,
       content: await buildStationWorkbook(telemetry),
@@ -587,5 +645,87 @@ export async function sendExecutiveBriefing(telemetry: ExecutiveTelemetry) {
     }],
   });
 
-  return { recipientCount: recipients.length };
+  return { recipientCount: recipients.length, ccCount: cc.length };
+}
+
+export async function sendWeeklyExecutiveDigest(
+  telemetry: ExecutiveTelemetry,
+  weeklyHtmlSummary: {
+    this_week_range: string;
+    prev_week_range: string;
+    this_7d_litres: number;
+    prev_7d_litres: number;
+    wow_litres_pct: number | null;
+    this_7d_collection: number;
+    wow_collection_pct: number | null;
+    this_7d_digital_pct: number;
+    mtd_achieved_pct: number;
+    projected_eom_pct: number;
+    next_7d_forecast_litres: number;
+    chronic_zero_count_3d_plus: number;
+    chronic_lost_revenue_rs: number;
+  },
+  weeklyWorkbookBuffer: Buffer,
+  pdfBuffer?: Buffer,
+) {
+  const { sender, recipients, cc, password } = readEmailConfig();
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: sender, pass: password },
+  });
+
+  const wowVol =
+    weeklyHtmlSummary.wow_litres_pct !== null
+      ? `${weeklyHtmlSummary.wow_litres_pct >= 0 ? '+' : ''}${weeklyHtmlSummary.wow_litres_pct}% WoW`
+      : 'N/A';
+  const wowColl =
+    weeklyHtmlSummary.wow_collection_pct !== null
+      ? `${weeklyHtmlSummary.wow_collection_pct >= 0 ? '+' : ''}${weeklyHtmlSummary.wow_collection_pct}% WoW`
+      : 'N/A';
+
+  const html = `
+    <div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;color:#0f172a">
+      <div style="background:#0f172a;color:#ffffff;padding:18px 22px;border-radius:10px 10px 0 0">
+        <h2 style="margin:0;font-size:18px">GO Gas Weekly Executive Board Digest</h2>
+        <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1">Window: ${escapeHtml(weeklyHtmlSummary.this_week_range)} vs ${escapeHtml(weeklyHtmlSummary.prev_week_range)}</p>
+      </div>
+      <div style="border:1px solid #cbd5e1;border-top:none;padding:18px 22px;border-radius:0 0 10px 10px">
+        <table style="width:100%;border-collapse:collapse;font-size:13px">
+          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">7-Day Sales Volume</td><td style="padding:8px;border:1px solid #e2e8f0">${number(weeklyHtmlSummary.this_7d_litres)} L (${escapeHtml(wowVol)})</td></tr>
+          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">7-Day Net Collections</td><td style="padding:8px;border:1px solid #e2e8f0">₹${number(weeklyHtmlSummary.this_7d_collection)} (${escapeHtml(wowColl)} • Digital ${weeklyHtmlSummary.this_7d_digital_pct}%)</td></tr>
+          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">MTD Target Pace &amp; EOM Landing</td><td style="padding:8px;border:1px solid #e2e8f0">${weeklyHtmlSummary.mtd_achieved_pct}% Achieved • EOM Projected: ${weeklyHtmlSummary.projected_eom_pct}%</td></tr>
+          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">Next 7-Day Demand Forecast</td><td style="padding:8px;border:1px solid #e2e8f0">${number(weeklyHtmlSummary.next_7d_forecast_litres)} L</td></tr>
+          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">Chronic Zero-Sale Stations (&ge;3 Days)</td><td style="padding:8px;border:1px solid #e2e8f0;color:#b91c1c;font-weight:600">${weeklyHtmlSummary.chronic_zero_count_3d_plus} Stations (~₹${number(weeklyHtmlSummary.chronic_lost_revenue_rs)} est. lost revenue)</td></tr>
+        </table>
+        <p style="font-size:12px;color:#475569;margin-top:14px">Attached: 3-Sheet Weekly Executive Board Workbook (.xlsx)${pdfBuffer ? ' and Executive Dossier (.pdf)' : ''}.</p>
+      </div>
+    </div>
+  `;
+
+  const attachments: any[] = [
+    {
+      filename: `GO_Gas_Weekly_Board_Digest_${telemetry.date}.xlsx`,
+      content: weeklyWorkbookBuffer,
+      contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    },
+  ];
+  if (pdfBuffer) {
+    attachments.push({
+      filename: `GO_Gas_Executive_Dossier_${telemetry.date}.pdf`,
+      content: pdfBuffer,
+      contentType: 'application/pdf',
+    });
+  }
+
+  await transporter.sendMail({
+    from: `"GO Gas Operations Desk" <${sender}>`,
+    to: recipients,
+    ...(cc.length > 0 ? { cc } : {}),
+    subject: `GO Gas Weekly Executive Board Digest — ${weeklyHtmlSummary.this_week_range}`,
+    text: `GO Gas Weekly Digest (${weeklyHtmlSummary.this_week_range}): 7d Sales ${number(weeklyHtmlSummary.this_7d_litres)} L (${wowVol}), 7d Collections ₹${number(weeklyHtmlSummary.this_7d_collection)}, MTD ${weeklyHtmlSummary.mtd_achieved_pct}% (EOM Proj ${weeklyHtmlSummary.projected_eom_pct}%).`,
+    html,
+    attachments,
+  });
+
+  return { recipientCount: recipients.length, ccCount: cc.length };
 }

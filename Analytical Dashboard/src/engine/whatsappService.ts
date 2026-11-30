@@ -36,6 +36,9 @@ export interface WhatsAppServiceStatus {
   recipientsMasked: string[];
   qrCodeDataUrl?: string;
   lastSentAt?: string;
+  socketState?: string;
+  socketHealthy?: boolean;
+  lastSocketHealthyAt?: string;
 }
 
 export interface WhatsAppSessionState {
@@ -168,13 +171,19 @@ function startReadyStateDetection(client: InstanceType<typeof Client>) {
           socketState = String(sock?.state || '');
           hasSynced = Boolean(sock?.hasSynced);
         } catch {}
+        if (!socketState) {
+          try {
+            const bus = w.require('WAWebBackendEventBus')?.BackendEventBus;
+            socketState = String(bus?.socketState || '');
+            hasSynced = hasSynced || Boolean(bus?.isMainStreamReadyMd);
+          } catch {}
+        }
         try {
           const prefs = w.require('WAWebUserPrefsMeUser');
           hasWid = Boolean(prefs?.getMaybeMePnUser?.() || prefs?.getMaybeMeLidUser?.());
         } catch {}
         const wwebReady = typeof w.WWebJS !== 'undefined';
-        const linked = hasWid && socketState === 'CONNECTED' && hasSynced;
-        // Only trigger onAppStateHasSyncedEvent once per page load if hasSynced was already true before listener attachment
+        const linked = hasWid && (socketState === 'CONNECTED' || hasSynced);
         if (linked && typeof w.onAppStateHasSyncedEvent === 'function' && !wwebReady && !w.__goGasSyncTriggered) {
           w.__goGasSyncTriggered = true;
           void w.onAppStateHasSyncedEvent();
@@ -182,7 +191,16 @@ function startReadyStateDetection(client: InstanceType<typeof Client>) {
         return { linked, synced: hasSynced, wwebReady, socketState };
       })) as { linked?: boolean; synced?: boolean; wwebReady?: boolean; socketState?: string } | null;
 
-      if (check?.linked && check?.wwebReady && !whatsappClientReady) {
+      if (check?.linked && !check?.wwebReady && !whatsappClientReady) {
+        // If page is already authenticated & synced on disk restore, ensure Client.inject() runs
+        readyConfirmedTicks++;
+        if (readyConfirmedTicks === 3) {
+          const injectFn = Reflect.get(client, 'inject');
+          if (typeof injectFn === 'function') {
+            void Promise.resolve(Reflect.apply(injectFn, client, [])).catch(() => {});
+          }
+        }
+      } else if (check?.linked && check?.wwebReady && !whatsappClientReady) {
         readyConfirmedTicks++;
         // Allow Client.js one cycle (~2s) to emit Events.READY naturally after LoadUtils finishes
         if (readyConfirmedTicks >= 2 && !whatsappClientReady) {
@@ -225,7 +243,7 @@ async function sendActivePresenceHeartbeat(client: InstanceType<typeof Client>):
     evaluate?: (fn: () => unknown) => Promise<unknown>;
   } | null;
   if (!page || page.isClosed?.() || typeof page.evaluate !== 'function') {
-    return 'CLOSED';
+    return 'CLOSED_PAGE';
   }
   return String(
     (await page.evaluate(() => {
@@ -255,6 +273,9 @@ async function sendActivePresenceHeartbeat(client: InstanceType<typeof Client>):
 
       if (!socketState || socketState === 'CONNECTED') {
         try {
+          w.require?.('WAWebStreamModel')?.Stream?.markAvailable?.();
+        } catch {}
+        try {
           w.require?.('WAWebPresenceChatAction')?.sendPresenceAvailable?.();
         } catch {}
       }
@@ -263,9 +284,52 @@ async function sendActivePresenceHeartbeat(client: InstanceType<typeof Client>):
   );
 }
 
+const UNLINKED_SOCKET_STATES = ['UNPAIRED', 'UNPAIRED_IDLE', 'CONFLICT', 'DEPRECATED_VERSION', 'TOS_BLOCK', 'SMB_TOS_BLOCK'];
+// States where the page is alive but the WhatsApp socket is not actually talking to the server.
+const STALLED_SOCKET_STATES = ['TIMEOUT', 'CLOSED', 'OPENING', 'PAIRING', 'DISCONNECTED', 'RESUMING'];
+
+export function classifySocketState(state: string): 'healthy' | 'stalled' | 'unlinked' {
+  const s = String(state || '').toUpperCase();
+  if (UNLINKED_SOCKET_STATES.includes(s)) return 'unlinked';
+  if (STALLED_SOCKET_STATES.includes(s)) return 'stalled';
+  return 'healthy';
+}
+
+let lastSocketState = '';
+let lastSocketHealthyAt = 0;
+
+/** Wait (poking the socket) until WhatsApp reports CONNECTED, or give up after timeoutMs. */
+async function waitForConnectedSocket(client: InstanceType<typeof Client>, timeoutMs = 20_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let state = '';
+  while (Date.now() < deadline) {
+    state = await sendActivePresenceHeartbeat(client).catch(() => '');
+    lastSocketState = state;
+    if (classifySocketState(state) === 'healthy' && state !== 'CLOSED') {
+      lastSocketHealthyAt = Date.now();
+      return state || 'CONNECTED';
+    }
+    if (state === 'CLOSED_PAGE') break;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return state;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 function startSessionKeepAlive(client: InstanceType<typeof Client>) {
   if (keepAliveInterval) clearInterval(keepAliveInterval);
   let consecutiveBadStates = 0;
+  let consecutiveStalledStates = 0;
+  lastSocketHealthyAt = Date.now();
   // Send an immediate presence heartbeat as soon as session becomes Ready
   void sendActivePresenceHeartbeat(client).catch(() => {});
 
@@ -279,12 +343,23 @@ function startSessionKeepAlive(client: InstanceType<typeof Client>) {
         return;
       }
       const state = await sendActivePresenceHeartbeat(client);
-      // Empty state or standard active/reconnecting states are healthy; never tear down a live session on empty state
-      const unhealthy = ['UNPAIRED', 'UNPAIRED_IDLE', 'CONFLICT', 'DEPRECATED_VERSION', 'TOS_BLOCK', 'SMB_TOS_BLOCK'].includes(state);
-      consecutiveBadStates = unhealthy ? consecutiveBadStates + 1 : 0;
+      lastSocketState = state;
+      const health = classifySocketState(state);
+      consecutiveBadStates = health === 'unlinked' ? consecutiveBadStates + 1 : 0;
+      consecutiveStalledStates = health === 'stalled' ? consecutiveStalledStates + 1 : 0;
+      if (health === 'healthy') lastSocketHealthyAt = Date.now();
+
       if (consecutiveBadStates >= 3) {
         consecutiveBadStates = 0;
         console.warn(`[WHATSAPP] Keep-alive detected persistent unlinked socket state "${state}"; restarting session...`);
+        await refreshWhatsAppClient(false);
+        return;
+      }
+      // Socket stuck in TIMEOUT/CLOSED/OPENING for ~2+ minutes: the phone shows an old "last active"
+      // time and messages queue forever. Restart the browser with the saved session (no QR needed).
+      if (consecutiveStalledStates >= 3) {
+        consecutiveStalledStates = 0;
+        console.warn(`[WHATSAPP] Keep-alive: socket stuck in "${state}" for over 2 minutes; restarting browser with saved session...`);
         await refreshWhatsAppClient(false);
       }
     } catch {
@@ -444,7 +519,10 @@ function protectAsyncPageEventHandlers(client: InstanceType<typeof Client>): voi
       // Keep the configured user agent if the browser version cannot be read
     }
 
-    return Reflect.apply(afterBrowserInitialized, authStrategy, args);
+    const initResult = await Promise.resolve(Reflect.apply(afterBrowserInitialized, authStrategy, args));
+    // Immediately begin polling page readiness on saved-session boot so we never hang waiting for legacy events
+    startReadyStateDetection(client);
+    return initResult;
   };
 
   if (!Reflect.set(authStrategy, 'afterBrowserInitialized', guardedAfterBrowserInitialized)) {
@@ -600,7 +678,7 @@ export function cleanStaleSessionLocks(baseDataPath: string): void {
     for (const entry of entries) {
       if (!entry.isDirectory() || !entry.name.startsWith('session')) continue;
       const profileDir = path.join(baseDataPath, entry.name);
-      const lockFiles = ['lockfile', 'SingletonLock', 'SingletonCookie', 'SingletonSocket'];
+      const lockFiles = ['lockfile', 'SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort'];
       for (const file of lockFiles) {
         const fullPath = path.join(profileDir, file);
         try {
@@ -618,13 +696,72 @@ export function cleanStaleSessionLocks(baseDataPath: string): void {
   }
 }
 
+/**
+ * Terminates any orphaned headless Chrome processes still holding a lock on `.wwebjs_auth/session-*`
+ * (for example after Ctrl+C or an abrupt terminal restart on Windows), without touching the user's
+ * personal Chrome browser or deleting saved WhatsApp credentials.
+ */
+function releaseOrphanedProfileBrowser(baseDataPath: string, clientId?: string): void {
+  const targetDir = clientId !== undefined
+    ? getProfileDirForClientId(baseDataPath, clientId)
+    : baseDataPath;
+  if (!targetDir || !fs.existsSync(targetDir)) return;
+
+  if (process.platform === 'win32') {
+    try {
+      const psScript = [
+        '$target = $env:GO_GAS_WA_PROFILE_DIR;',
+        'if ($target) {',
+        '  Get-CimInstance Win32_Process -Filter "Name = \'chrome.exe\'" |',
+        '    Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($target, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |',
+        '    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+        '}',
+      ].join(' ');
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+        env: { ...process.env, GO_GAS_WA_PROFILE_DIR: targetDir },
+        stdio: 'ignore',
+        timeout: 6000,
+      });
+    } catch {
+      // Best-effort process cleanup
+    }
+  } else {
+    try {
+      execFileSync('pkill', ['-f', targetDir], { stdio: 'ignore', timeout: 3000 });
+    } catch {
+      // No matching process
+    }
+  }
+
+  cleanStaleSessionLocks(baseDataPath);
+}
+
+function rotateActiveClientId(baseDataPath: string): string {
+  const nextClientId = `go-gas-${Date.now()}`;
+  try {
+    fs.mkdirSync(baseDataPath, { recursive: true });
+    fs.writeFileSync(getActiveClientIdFilePath(baseDataPath), nextClientId, 'utf-8');
+  } catch {
+    // ignore write warning
+  }
+  return nextClientId;
+}
+
 async function wipeSessionDirectoryResilient(baseDataPath: string): Promise<void> {
+  // Always rotate .active_client_id first so the next browser launches in a 100% clean, unlocked folder
+  const nextId = rotateActiveClientId(baseDataPath);
+  const nextDirName = `session-${nextId}`;
   if (!fs.existsSync(baseDataPath)) return;
   const entries = fs.readdirSync(baseDataPath, { withFileTypes: true });
   for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith('session')) continue;
+    if (!entry.isDirectory() || !entry.name.startsWith('session') || entry.name === nextDirName) continue;
     const targetDir = path.join(baseDataPath, entry.name);
-    await fs.promises.rm(targetDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+    try {
+      await fs.promises.rm(targetDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
+    } catch {
+      // Best-effort cleanup: Windows may briefly hold a lock on retired Chrome cache files;
+      // since .active_client_id already points to nextDirName, this never blocks fresh QR generation.
+    }
   }
 }
 
@@ -688,25 +825,28 @@ export function getWhatsAppSessionState(): WhatsAppSessionState {
   return { ...sessionState };
 }
 
-function initializeWhatsAppClientAttempt(attempt: number): Promise<void> {
+let currentInitGeneration = 0;
+
+function initializeWhatsAppClientAttempt(attempt: number, generation: number): Promise<void> {
+  if (generation !== currentInitGeneration) return Promise.resolve();
   const activeClient = createWhatsAppClient();
   whatsappClient = activeClient;
   protectAsyncPageEventHandlers(activeClient);
   protectPageInjection(activeClient);
 
   activeClient.on('qr', (qrCode: string) => {
-    if (whatsappClient !== activeClient) return;
+    if (generation !== currentInitGeneration || whatsappClient !== activeClient) return;
     clearPairing();
     updateSessionState({ connectionStatus: 'Connecting (Scan QR)', qrCodeData: qrCode });
   });
 
   activeClient.on('loading_screen', () => {
-    if (whatsappClient !== activeClient || whatsappClientReady) return;
+    if (generation !== currentInitGeneration || whatsappClient !== activeClient || whatsappClientReady) return;
     if (sessionState.qrCodeData || pairingStartedAt) markPairingStarted();
   });
 
   activeClient.on('authenticated', () => {
-    if (whatsappClient !== activeClient) return;
+    if (generation !== currentInitGeneration || whatsappClient !== activeClient) return;
     if (!whatsappClientReady) {
       markPairingStarted();
     }
@@ -714,7 +854,7 @@ function initializeWhatsAppClientAttempt(attempt: number): Promise<void> {
   });
 
   activeClient.on('ready', () => {
-    if (whatsappClient !== activeClient) return;
+    if (generation !== currentInitGeneration || whatsappClient !== activeClient) return;
     if (readyPollInterval) {
       clearInterval(readyPollInterval);
       readyPollInterval = null;
@@ -729,7 +869,7 @@ function initializeWhatsAppClientAttempt(attempt: number): Promise<void> {
   });
 
   activeClient.on('auth_failure', (message: string) => {
-    if (whatsappClient !== activeClient) return;
+    if (generation !== currentInitGeneration || whatsappClient !== activeClient) return;
     clearKeepAliveTimers();
     whatsappClient = null;
     initializingClient = false;
@@ -745,7 +885,7 @@ function initializeWhatsAppClientAttempt(attempt: number): Promise<void> {
   });
 
   activeClient.on('disconnected', (reason: string) => {
-    if (whatsappClient !== activeClient) return;
+    if (generation !== currentInitGeneration || whatsappClient !== activeClient) return;
     clearKeepAliveTimers();
     clearPairing();
     initializingClient = false;
@@ -753,13 +893,13 @@ function initializeWhatsAppClientAttempt(attempt: number): Promise<void> {
     if (reason === 'LOGOUT') {
       whatsappClient = null;
       updateSessionState({
-        connectionStatus: 'Connection error',
+        connectionStatus: 'Connecting (Scan QR)',
         qrCodeData: '',
-        connectionError: 'WhatsApp Web reported that this session was logged out. The saved product profile was preserved. Use New QR if you want to pair again.',
+        connectionError: undefined,
       });
-      console.warn('[WHATSAPP] WhatsApp Web reported LOGOUT; preserving the saved LocalAuth profile. A new QR can be requested manually.');
-      void activeClient.destroy().catch((error: unknown) => {
-        console.error(`[WHATSAPP] Failed to close the logged-out browser: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn('[WHATSAPP] WhatsApp Web reported LOGOUT; rotating to a clean profile and generating a fresh QR code automatically...');
+      void destroyClientAndReleaseLocks(activeClient).finally(() => {
+        scheduleSessionRecovery('phone_logout', 1200, true);
       });
       return;
     }
@@ -773,21 +913,47 @@ function initializeWhatsAppClientAttempt(attempt: number): Promise<void> {
   let attemptTask: Promise<void>;
   attemptTask = activeClient.initialize().then(
     () => {
-      if (whatsappClient === activeClient) initializingClient = false;
+      if (generation === currentInitGeneration && whatsappClient === activeClient) {
+        initializingClient = false;
+      }
     },
     async (error: unknown) => {
-      if (whatsappClient !== activeClient) return;
+      if (generation !== currentInitGeneration || whatsappClient !== activeClient) {
+        void destroyClientAndReleaseLocks(activeClient);
+        return;
+      }
+
+      // If startReadyStateDetection already promoted this live session to Ready with a healthy socket,
+      // do not tear down the working browser over a late post-navigation initialize() warning.
+      if (whatsappClientReady) {
+        const liveSocket = await sendActivePresenceHeartbeat(activeClient).catch(() => 'CLOSED_PAGE');
+        if (liveSocket !== 'CLOSED_PAGE' && classifySocketState(liveSocket) === 'healthy') {
+          initializingClient = false;
+          return;
+        }
+      }
+
       const message = error instanceof Error ? error.message : String(error);
       whatsappClient = null;
       whatsappClientReady = false;
       await destroyClientAndReleaseLocks(activeClient);
+      if (generation !== currentInitGeneration) return;
 
       if (attempt < 3 && (isRetryableWhatsAppInitializationError(error) || isWhatsAppSessionProfileLockError(error)) && initializingClient) {
-        console.warn(`[WHATSAPP] WhatsApp Web initialization interrupted (${message}); retrying (${attempt}/3)...`);
-        updateSessionState({ connectionStatus: 'Connecting (Scan QR)', qrCodeData: '' });
+        console.warn(`[WHATSAPP] WhatsApp Web initialization interrupted (${message}); cleaning orphaned browser lock and retrying (${attempt}/3)...`);
+        if (isWhatsAppSessionProfileLockError(error)) {
+          const baseDataPath = resolveProjectPath(WHATSAPP_AUTH_DIRECTORY);
+          const clientId = getActiveClientId(baseDataPath);
+          releaseOrphanedProfileBrowser(baseDataPath, clientId);
+        }
+        const hasSaved = hasSavedSessionOnDisk();
+        updateSessionState({
+          connectionStatus: hasSaved ? 'Connecting (Restoring session)' : 'Connecting (Scan QR)',
+          qrCodeData: '',
+        });
         await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
-        if (initializingClient && !whatsappClient) {
-          await initializeWhatsAppClientAttempt(attempt + 1);
+        if (generation === currentInitGeneration && initializingClient && !whatsappClient) {
+          await initializeWhatsAppClientAttempt(attempt + 1, generation);
         }
         return;
       }
@@ -832,20 +998,29 @@ export function initializeWhatsAppClient(
 ) {
   registerGracefulShutdownHooks();
   if (onStateChange) sessionStateListener = onStateChange;
-  if (!WHATSAPP_ENABLED || whatsappClient || initializingClient) return;
+  if (!WHATSAPP_ENABLED || whatsappClient || whatsappClientReady || initializingClient || initializationTask || clientRefreshTask) return;
 
   if (autoReconnectTimer) {
     clearTimeout(autoReconnectTimer);
     autoReconnectTimer = null;
   }
+  if (sessionRecoveryTimer) {
+    clearTimeout(sessionRecoveryTimer);
+    sessionRecoveryTimer = null;
+  }
+  const generation = ++currentInitGeneration;
   initializingClient = true;
   whatsappClientReady = false;
+  const baseDataPath = resolveProjectPath(WHATSAPP_AUTH_DIRECTORY);
+  const activeClientId = getActiveClientId(baseDataPath);
+  // Release any orphaned headless Chrome left behind by a previous process before launching
+  releaseOrphanedProfileBrowser(baseDataPath, activeClientId);
   const hasSaved = hasSavedSessionOnDisk();
   updateSessionState({
     connectionStatus: hasSaved ? 'Connecting (Restoring session)' : 'Connecting (Scan QR)',
     qrCodeData: '',
   });
-  void initializeWhatsAppClientAttempt(1);
+  void initializeWhatsAppClientAttempt(1, generation);
 }
 
 export async function refreshWhatsAppClient(resetProfile = false) {
@@ -864,8 +1039,17 @@ export async function refreshWhatsAppClient(resetProfile = false) {
 }
 
 async function refreshWhatsAppClientInternal(resetProfile: boolean) {
+  ++currentInitGeneration;
   clearKeepAliveTimers();
   clearPairing();
+  if (autoReconnectTimer) {
+    clearTimeout(autoReconnectTimer);
+    autoReconnectTimer = null;
+  }
+  if (sessionRecoveryTimer) {
+    clearTimeout(sessionRecoveryTimer);
+    sessionRecoveryTimer = null;
+  }
   const taskToStop = initializationTask;
   const activeClient = whatsappClient;
   whatsappClient = null;
@@ -876,20 +1060,31 @@ async function refreshWhatsAppClientInternal(resetProfile: boolean) {
   if (taskToStop) {
     await Promise.race([
       taskToStop.catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 2000)),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
     ]);
   }
+  const baseDataPath = resolveProjectPath(WHATSAPP_AUTH_DIRECTORY);
+  releaseOrphanedProfileBrowser(baseDataPath, getActiveClientId(baseDataPath));
 
   if (resetProfile) {
     updateSessionState({ connectionStatus: 'Connecting (Scan QR)', qrCodeData: '' });
-    const baseDataPath = resolveProjectPath(WHATSAPP_AUTH_DIRECTORY);
     await wipeSessionDirectoryResilient(baseDataPath);
     console.info('[WHATSAPP] Cleared LocalAuth session directory for fresh QR pairing.');
   }
-  initializeWhatsAppClient();
+  // Start fresh inside refresh while clientRefreshTask is active -> clear clientRefreshTask guard only for internal start
+  const generation = ++currentInitGeneration;
+  initializingClient = true;
+  whatsappClientReady = false;
+  const hasSaved = hasSavedSessionOnDisk();
+  updateSessionState({
+    connectionStatus: hasSaved ? 'Connecting (Restoring session)' : 'Connecting (Scan QR)',
+    qrCodeData: '',
+  });
+  void initializeWhatsAppClientAttempt(1, generation);
 }
 
 export async function disconnectWhatsAppClient() {
+  ++currentInitGeneration;
   clearKeepAliveTimers();
   clearPairing();
   const taskToStop = initializationTask;
@@ -984,6 +1179,9 @@ export function getWhatsAppStatus(): WhatsAppServiceStatus {
   return {
     enabled,
     connected,
+    socketState: lastSocketState || undefined,
+    socketHealthy: hasGateway || (whatsappClientReady && classifySocketState(lastSocketState) === 'healthy'),
+    lastSocketHealthyAt: lastSocketHealthyAt ? new Date(lastSocketHealthyAt).toISOString() : undefined,
     status: !enabled ? 'disabled' : connected ? 'ready' : 'pairing_required',
     provider: hasGateway ? 'direct_gateway' : 'whatsapp_web',
     recipientCount: recipients.length,
@@ -1025,13 +1223,80 @@ async function ensureWhatsAppPageReady(client: InstanceType<typeof Client>): Pro
   }
 }
 
+async function waitForServerAck(
+  client: InstanceType<typeof Client>,
+  message: unknown,
+  timeoutMs: number,
+): Promise<boolean> {
+  const msg = message as {
+    ack?: number;
+    id?: { _serialized?: string };
+  } | null | undefined;
+  if (!msg) return false;
+  if (typeof msg.ack === 'number') {
+    if (msg.ack >= 1) return true;
+    if (msg.ack < 0) return false;
+  }
+
+  const serializedId = msg.id?._serialized;
+  if (!serializedId) {
+    return typeof msg.ack === 'number' && msg.ack >= 0;
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pupPage = Reflect.get(client, 'pupPage') as {
+      isClosed?: () => boolean;
+      evaluate?: <T>(fn: (id: string) => T, id: string) => Promise<T>;
+    } | null;
+    if (!pupPage || pupPage.isClosed?.() || typeof pupPage.evaluate !== 'function') {
+      return false;
+    }
+
+    try {
+      const liveState = await pupPage.evaluate((id: string) => {
+        const w = window as unknown as Record<string, any>;
+        const liveMsg = w.require?.('WAWebCollections')?.Msg?.get?.(id);
+        const sockState = String(
+          w.require?.('WAWebSocketModel')?.Socket?.state ||
+          w.require?.('WAWebBackendEventBus')?.BackendEventBus?.socketState ||
+          '',
+        );
+        return {
+          found: Boolean(liveMsg),
+          ack: typeof liveMsg?.ack === 'number' ? liveMsg.ack : null,
+          sockState,
+        };
+      }, serializedId);
+
+      if (typeof liveState?.ack === 'number') {
+        if (liveState.ack >= 1) return true;
+        if (liveState.ack < 0) return false;
+      }
+      if (liveState?.sockState && classifySocketState(liveState.sockState) !== 'healthy') {
+        return false;
+      }
+    } catch {
+      // Transient evaluation hiccup; keep polling until deadline
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+
+  // If waitUntilMsgSent already resolved and the live socket is still CONNECTED without ACK_ERROR (-1),
+  // treat the handoff as accepted rather than tearing down a healthy session.
+  const finalSocketState = await sendActivePresenceHeartbeat(client).catch(() => '');
+  return classifySocketState(finalSocketState) === 'healthy' && finalSocketState !== 'CLOSED_PAGE';
+}
+
 async function dispatchWhatsAppWebMessageWithRetry(
   client: InstanceType<typeof Client>,
   phone: string,
   content: string,
   maxRetries = 3
 ): Promise<void> {
-  const phoneNumber = phone.replace(/\D/g, '');
+  const digits = phone.replace(/\D/g, '');
+  const phoneNumber = digits.length === 10 ? `91${digits}` : digits;
   let lastError: unknown = null;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -1041,10 +1306,19 @@ async function dispatchWhatsAppWebMessageWithRetry(
       }
 
       await ensureWhatsAppPageReady(client);
+      const socketState = await waitForConnectedSocket(client, 20_000);
+      const socketHealth = classifySocketState(socketState);
+      if (socketHealth !== 'healthy' || socketState === 'CLOSED_PAGE') {
+        throw new Error(`WhatsApp socket is not connected (state: ${socketState || 'unknown'}). Session restart required.`);
+      }
 
       let targetChatId: string | null = null;
       try {
-        const contact = await client.getNumberId(phoneNumber);
+        const contact = await withTimeout(
+          client.getNumberId(phoneNumber),
+          15_000,
+          'WhatsApp getNumberId',
+        );
         if (contact?._serialized) {
           targetChatId = contact._serialized;
         } else if (contact === null) {
@@ -1069,7 +1343,24 @@ async function dispatchWhatsAppWebMessageWithRetry(
         targetChatId = `${phoneNumber}@c.us`;
       }
 
-      await client.sendMessage(targetChatId, content);
+      // Pass sendSeen: false so WWebJS never calls WAWebUpdateUnreadChatAction.sendSeen (which crashes on
+      // unopened/@lid chats and calls Stream.markUnavailable()), and waitUntilMsgSent: true so WhatsApp Web
+      // awaits addAndSendMsgToChat's server-send promise before returning.
+      const sent = await withTimeout(
+        client.sendMessage(targetChatId, content, {
+          sendSeen: false,
+          waitUntilMsgSent: true,
+        }),
+        35_000,
+        'WhatsApp sendMessage',
+      );
+      // ack: -1 error, 0 pending (clock icon), 1 server received, 2 delivered, 3 read
+      const ackOk = await waitForServerAck(client, sent, 12_000);
+      if (!ackOk) {
+        throw new Error('Message rejected or socket disconnected before server acknowledgement. The session will be refreshed.');
+      }
+      // Re-assert AVAILABLE stream state after send so the linked device stays active on the phone
+      await sendActivePresenceHeartbeat(client).catch(() => {});
       return;
     } catch (err) {
       lastError = err;
@@ -1112,8 +1403,28 @@ export async function sendWhatsAppMessage(
   if (Boolean(gatewayUrl) !== Boolean(gatewayToken)) {
     throw new Error('Both WHATSAPP_API_URL and WHATSAPP_API_TOKEN must be configured to use the WhatsApp gateway.');
   }
+
+  // If a saved WhatsApp Web session is actively restoring on server boot or refresh, wait up to 45s for Ready
+  if (
+    !gatewayUrl &&
+    !whatsappClientReady &&
+    (initializingClient || clientRefreshTask || sessionState.connectionStatus.includes('Restoring')) &&
+    !sessionState.qrCodeData
+  ) {
+    const restoreDeadline = Date.now() + 45_000;
+    while (Date.now() < restoreDeadline && !whatsappClientReady && !sessionState.qrCodeData) {
+      if (sessionState.connectionStatus === 'Connection error' || sessionState.connectionStatus === 'Disconnected') {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+
   if (!gatewayUrl && (!whatsappClient || !whatsappClientReady)) {
-    throw new Error('WhatsApp Web is not connected. Scan the pairing QR code before sending messages.');
+    if (sessionState.connectionStatus.includes('Restoring') || initializingClient) {
+      throw new Error('WhatsApp Web is still restoring your saved session in the background. Please retry in 15–20 seconds (no QR scan needed).');
+    }
+    throw new Error('WhatsApp Web is not connected. Open the WhatsApp button in the top bar to check connection status or scan QR.');
   }
 
   let deliveryCount = 0;
@@ -1169,6 +1480,10 @@ export async function sendWhatsAppMessage(
   if (deliveryCount > 0) lastSentTimestamp = Date.now();
 
   if (deliveryCount === 0 && errors.length > 0) {
+    // Dead socket / rejected messages: restart the browser with the saved session so the next send works.
+    if (!gatewayUrl && errors.some((e) => /socket is not connected|socket disconnected|stayed pending|timed out/i.test(e))) {
+      scheduleSessionRecovery('dispatch failed on stalled socket', 3000, false);
+    }
     throw new Error(`Failed to dispatch WhatsApp messages: ${errors[0]}`);
   }
 

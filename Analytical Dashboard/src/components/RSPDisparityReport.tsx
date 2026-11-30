@@ -193,6 +193,30 @@ export const RSPDisparityReport: React.FC<RSPDisparityReportProps> = ({
         </div>
       </div>
 
+      {/* Automated RSP Rate-Change Impact & Price-Elasticity Banner */}
+      {telemetry.rsp_elasticity && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div>
+            <div className="font-bold text-slate-900 dark:text-white">
+              Historical RSP Rate-Change &amp; Price Elasticity Signal
+            </div>
+            <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+              {telemetry.rsp_elasticity.narrative}
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5 font-mono shrink-0">
+            <span className="px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 font-semibold">
+              30d Δ: {telemetry.rsp_elasticity.rsp_30d_delta >= 0 ? '+' : ''}₹{telemetry.rsp_elasticity.rsp_30d_delta.toFixed(2)}/L
+            </span>
+            {telemetry.rsp_elasticity.median_elasticity !== null && (
+              <span className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-bold">
+                Elasticity ε = {telemetry.rsp_elasticity.median_elasticity}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Controls */}
       <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3">
         <div className="flex flex-wrap items-center gap-2">

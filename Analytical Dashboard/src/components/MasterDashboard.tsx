@@ -15,6 +15,7 @@ import { ExecutiveTelemetry, StationRecord } from '../types';
 import { TopPerformersTrendChart } from './TopPerformersTrendChart';
 import { SalesDropAlerts } from './SalesDropAlerts';
 import { CriticalBurnPredictionAlert } from './CriticalBurnPredictionAlert';
+import { ChronicZeroSaleMatrix } from './ChronicZeroSaleMatrix';
 import { SmartAnomalyDetectionCard } from './SmartAnomalyDetectionCard';
 import { fmtQty, fmtCurrency, fmtLakhs, fmtCrores } from '../engine/formatting';
 import productConfig from '../../../product-config.json';
@@ -202,6 +203,14 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
         telemetry={data}
         isCompact={isCompact}
         onNavigateToTab={onNavigateToTab}
+      />
+
+      {/* Chronic Zero-Sale Streak & Compliance Escalation SLA Matrix */}
+      <ChronicZeroSaleMatrix
+        stations={filteredStations}
+        date={data.date}
+        isCompact={isCompact}
+        onSelectStation={onSelectStation}
       />
 
       {/* 3-Month Top Performers Trend Line Chart */}

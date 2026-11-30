@@ -16,10 +16,8 @@ const dotenv = require('dotenv');
 const nodemailer = require('nodemailer');
 const productConfig = require('./product-config.json');
 
-// Load non-empty values in order, preserving earlier files as higher priority.
-const rootEnv = path.resolve(process.cwd(), '.env');
-const dashboardEnv = path.resolve(process.cwd(), 'Analytical Dashboard/.env');
-const manualEnv = path.resolve(process.cwd(), 'Manual Work/.env');
+// Single source of truth: project-root .env
+const rootEnv = path.resolve(__dirname, '.env');
 
 function loadEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return;
@@ -29,8 +27,6 @@ function loadEnvFile(filePath) {
   }
 }
 
-loadEnvFile(dashboardEnv);
-loadEnvFile(manualEnv);
 loadEnvFile(rootEnv);
 
 const appName = process.env.APP_NAME || productConfig.application.name;
@@ -299,17 +295,17 @@ async function main() {
   log(`Sender User      : ${smtpUser || '(NOT SET)'}`);
 
   if (!smtpUser || !smtpPass || smtpUser.includes('YOUR_GMAIL') || smtpPass.includes('xxxx')) {
-    log('ERROR: SMTP credentials are not configured in Analytical Dashboard/.env');
+    log('ERROR: SMTP credentials are not configured in .env');
     log('To enable zero-cost morning emails:');
     log('1. Go to your Google Account -> Security -> 2-Step Verification -> App Passwords.');
     log('2. Create an App Password for "Mail" / "GO Gas".');
-    log('3. Set SMTP_USER=your_email@gmail.com and SMTP_PASS=your_16_char_password in Analytical Dashboard/.env');
-    log('4. Set SMTP_TO=recipient1@gogas.co.in,recipient2@gogas.co.in');
+    log('3. Set REPORT_SENDER_EMAIL=your_email@gmail.com and REPORT_SENDER_APP_PASSWORD=your_16_char_password in .env');
+    log('4. Set REPORT_RECIPIENT_EMAILS=recipient1@gogas.co.in,recipient2@gogas.co.in');
     process.exit(1);
   }
 
   if (!smtpTo) {
-    log('ERROR: No recipient defined. Please set SMTP_TO in Analytical Dashboard/.env');
+    log('ERROR: No recipient defined. Please set REPORT_RECIPIENT_EMAILS in .env');
     process.exit(1);
   }
 

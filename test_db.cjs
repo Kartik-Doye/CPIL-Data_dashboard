@@ -3,12 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const productConfig = require('./product-config.json');
 
-// 1. Parse .env manually (no dependencies required)
+// 1. Parse project-root .env (single source of truth)
 function loadEnv() {
   const envPaths = [
-    path.resolve(process.cwd(), 'Analytical Dashboard/.env'),
-    path.resolve(process.cwd(), '.env'),
-    path.resolve(process.cwd(), 'Manual Work/.env'),
+    path.resolve(__dirname, '.env'),
   ];
   const env = {
     DB_HOST: productConfig.database.host,
@@ -48,7 +46,7 @@ const config = loadEnv();
 console.log('========================================================');
 console.log('   GO Gas — Local PostgreSQL Connection Diagnostic');
 console.log('========================================================');
-console.log('Config from Analytical Dashboard/.env:');
+console.log('Config from project-root .env:');
 console.log(` - Host     : ${config.DB_HOST}`);
 console.log(` - Port     : ${config.DB_PORT}`);
 console.log(` - Database : ${config.DB_NAME}`);
@@ -124,8 +122,8 @@ async function runDiagnostics() {
   console.log(`\n[3/3] Authenticating as user "${config.DB_USER}" to database "${config.DB_NAME}"...`);
   
   if (config.DB_PASSWORD === 'CHANGE_ME_READER') {
-    console.warn('⚠️ NOTICE: Analytical Dashboard/.env is still using the placeholder "CHANGE_ME_READER".');
-    console.info('   If authentication fails below, please update BOT_READER_PASSWORD in Analytical Dashboard/.env.\n');
+    console.warn('⚠️ NOTICE: .env is still using the placeholder "CHANGE_ME_READER".');
+    console.info('   If authentication fails below, please update BOT_READER_PASSWORD in .env.\n');
   }
 
   const { Pool } = pg;
@@ -205,7 +203,7 @@ async function runDiagnostics() {
     if (err.message && err.message.includes('password authentication failed')) {
       console.log(`🔍 CAUSE: Password authentication failed for user "${config.DB_USER}".`);
       console.log('\n💡 HOW TO FIX:');
-      console.log('  1. Open "Analytical Dashboard/.env" in your editor.');
+      console.log('  1. Open ".env" in the project root.');
       console.log('  2. If you installed PostgreSQL as "postgres", set:');
       console.log('        DB_USER=postgres');
       console.log('        BOT_READER_PASSWORD=your_actual_postgres_password');
@@ -215,7 +213,7 @@ async function runDiagnostics() {
       console.log('\n💡 HOW TO FIX:');
       console.log(`  Open pgAdmin or psql and run: CREATE DATABASE ${config.DB_NAME};`);
     } else {
-      console.log('💡 TIP: Check your settings in "Analytical Dashboard/.env".');
+      console.log('💡 TIP: Check your settings in ".env".');
     }
     console.log('========================================================\n');
   }

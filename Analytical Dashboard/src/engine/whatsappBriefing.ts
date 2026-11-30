@@ -19,6 +19,7 @@ type WhatsAppSalesTelemetry = Pick<
   tm_summary?: TMSummary[];
   all_stations?: StationRecord[];
   tm_target_meta?: ExecutiveTelemetry['tm_target_meta'];
+  data_freshness?: ExecutiveTelemetry['data_freshness'];
   history_30d?: ExecutiveTelemetry['history_30d'];
   stockout_risk_stations: Array<Pick<ExecutiveTelemetry['stockout_risk_stations'][number], 'name' | 'state' | 'days_left'>>;
   zero_sale_stations: Array<Pick<StationRecord, 'alds_name' | 'state' | 'tm' | 'remark'>>;
@@ -159,8 +160,13 @@ export function buildExecutiveWhatsAppMessage(telemetry: WhatsAppSalesTelemetry)
     ? `${topStation.alds_name} (${formatStationLitres(topStation.sale_qty)})`
     : 'No sales data';
 
+  const staleWarningLine = telemetry.data_freshness?.is_stale
+    ? `⚠️ *Data Freshness Notice:* Showing *${dateLabel}* (${telemetry.data_freshness.lag_days}d behind today — upload ${shortDateFormat(telemetry.data_freshness.expected_operating_date)} sales).`
+    : null;
+
   return [
     `🙏 *GO GAS EXECUTIVE BRIEF | ${dateLabel}*`,
+    ...(staleWarningLine ? [staleWarningLine] : []),
     `Respected Leadership, sharing today's analytical summary:`,
     `📊 *Sales:* ${wholeNumberFormat(telemetry.total_sale_qty)} L (${salesChange} vs 7d) | *Collection:* ₹${wholeNumberFormat(telemetry.total_collection)}${effectiveDiscount > 0 ? ` | *Discount (est.):* ₹${wholeNumberFormat(effectiveDiscount)}${discountPerL ? ` (₹${discountPerL}/L)` : ''}` : ''}`,
     `💳 *Payment Mix:* Digital ${paytmShare} | Cash ${cashShare}${topCashStation ? ` (Top Cash: ${topCashStation.name} ${topCashStation.cashPct}%)` : ''}`,

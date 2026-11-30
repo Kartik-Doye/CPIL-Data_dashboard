@@ -17,6 +17,7 @@ import {
 import { StationRecord, StationMonthlySales } from '../types';
 import { fmtQty, fmtCurrency, escapeCsvCell } from '../engine/formatting';
 import { recommendTanker } from '../engine/tanker';
+import { predictStation7dAndDryOut } from '../engine/stationForecast';
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -116,6 +117,12 @@ export const Station360Drawer: React.FC<Station360DrawerProps> = ({
 
   const dailyBurn = station.rolling_7d_burn || station.sale_qty || 0;
   const tankerRec = recommendTanker(dailyBurn, station.closing_dip_in_ltr, undefined, station.tank_cap);
+  const shiftDryOut = predictStation7dAndDryOut(
+    station.sale_date,
+    station.closing_dip_in_ltr,
+    dailyBurn,
+    history.length > 0 ? history.map((h) => ({ date: h.date, sale_qty: h.sale_qty })) : station.recent_7d_sales,
+  );
   const nominalRsp = station.new_rate || station.erp_rate || 0;
   const rspGap = Math.max(0, Number((nominalRsp - station.effective_rsp).toFixed(2)));
 
@@ -363,19 +370,24 @@ export const Station360Drawer: React.FC<Station360DrawerProps> = ({
 
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
               <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
-                Closing Dip & Cover
+                {tankerRec.installedTankLabel} &amp; Dip
               </span>
               <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5">
                 {fmtQty(station.closing_dip_in_ltr)} L
+                {tankerRec.availableUllageLtr !== null && (
+                  <span className="text-[10px] font-normal text-slate-500 ml-1">
+                    (Ullage: {fmtQty(tankerRec.availableUllageLtr)} L)
+                  </span>
+                )}
               </div>
               <span
-                className={`text-[10px] font-mono font-bold ${
-                  station.days_left < 2
+                className={`text-[10px] font-mono font-bold block ${
+                  shiftDryOut.smart_days_left < 2
                     ? 'text-rose-600 dark:text-rose-400'
                     : 'text-emerald-600 dark:text-emerald-400'
                 }`}
               >
-                {station.days_left > 30 ? '>30d' : `${station.days_left}d`} • {tankerRec.tankerLabel}
+                {shiftDryOut.expected_dryout_label} • {tankerRec.tankerLabel}
               </span>
             </div>
           </div>
@@ -459,7 +471,7 @@ export const Station360Drawer: React.FC<Station360DrawerProps> = ({
                   </span>
                   {predictedDepletionDate ? (
                     <span className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300 font-bold">
-                      Est. Depletion: {predictedDepletionDate}
+                      Dry-Out: {shiftDryOut.expected_dryout_label}
                     </span>
                   ) : (
                     <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 font-bold">

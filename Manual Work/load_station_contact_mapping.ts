@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import ExcelJS from 'exceljs';
 import pg from 'pg';
@@ -7,6 +8,7 @@ import productConfig from '../product-config.json';
 import { parseStationContactMappings } from '../Analytical Dashboard/src/engine/stationContactMapping.js';
 
 const { Pool } = pg;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function loadEnvFile(filePath: string) {
   if (!fs.existsSync(filePath)) return;
@@ -16,10 +18,11 @@ function loadEnvFile(filePath: string) {
   }
 }
 
-loadEnvFile(path.resolve(process.cwd(), 'Manual Work', '.env'));
-loadEnvFile(path.resolve(process.cwd(), '.env'));
+// Single source of truth: project-root .env
+const projectRoot = path.resolve(__dirname, '..');
+loadEnvFile(path.join(projectRoot, '.env'));
 
-const sourcePath = path.resolve(process.cwd(), 'Contact.xlsx');
+const sourcePath = path.join(projectRoot, 'Contact.xlsx');
 const applyChanges = process.argv.includes('--apply');
 
 async function main() {

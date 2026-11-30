@@ -18,7 +18,7 @@ import {
   naiveLastWeek,
   sameWeekdayAvg,
 } from './forecastFixes.js';
-import { getFestivalEntry } from './festivalCalendar.js';
+import { getFestivalEntry, getHolidayCalendarSummary } from './festivalCalendar.js';
 
 export interface HistoricalDay {
   date: string;
@@ -931,7 +931,8 @@ export function generateForecast(
   historicalDaily: Array<{ sale_date?: string; date?: string; sale_qty: number }>,
   forecastDays = 14,
   stationRecords?: StationRecord[],
-  persistedErrors?: PersistedForecastErrors
+  persistedErrors?: PersistedForecastErrors,
+  stationActions?: Record<string, { status: string; note?: string }>
 ): ForecastResult {
   const dates: Date[] = [];
   const actuals: number[] = [];
@@ -1041,6 +1042,44 @@ export function generateForecast(
   const overallMean = mean(actuals);
   const recentStd = stdDev(actuals.slice(-14)) || overallMean * 0.08;
 
+  // Compute near-term operational adjustment from recorded station action statuses & critical dry-outs
+  let maintenanceStationCount = 0;
+  let openStockoutCount = 0;
+  let dispatchedRecoveryCount = 0;
+  let rawDay1OperationalDelta = 0;
+
+  if (stationRecords && stationRecords.length > 0) {
+    for (const st of stationRecords) {
+      const action = stationActions?.[st.erp_code]?.status;
+      const burn = st.rolling_7d_burn || st.sale_qty || 0;
+      const isMaintenanceRemark = /maintenance|breakdown|calibration|repair/i.test(st.remark || '');
+
+      if (action === 'Dispenser Maintenance' || (isMaintenanceRemark && action !== 'Resolved')) {
+        maintenanceStationCount++;
+        if (st.sale_qty > 0) {
+          rawDay1OperationalDelta -= st.sale_qty * 0.7;
+        }
+      } else if (action === 'Tanker Dispatched' || action === 'Stock Confirmed') {
+        if (st.sale_qty === 0 && burn > 0) {
+          dispatchedRecoveryCount++;
+          rawDay1OperationalDelta += burn * 0.75;
+        }
+      } else if (action !== 'Resolved') {
+        // Unresolved Open critical dry-out (<1.0 day left while still selling today)
+        if (st.days_left < 1 && st.sale_qty > 0 && (st.closing_dip_in_ltr || 0) <= 0) {
+          openStockoutCount++;
+          rawDay1OperationalDelta -= st.sale_qty * 0.5;
+        } else if (st.days_left > 0 && st.days_left < 0.8 && st.sale_qty > 0 && action === 'Open') {
+          openStockoutCount++;
+          rawDay1OperationalDelta -= st.sale_qty * 0.35;
+        }
+      }
+    }
+  }
+
+  const maxOpClamp = overallMean * 0.1;
+  const clampedDay1OpDelta = Math.max(-maxOpClamp, Math.min(maxOpClamp, rawDay1OperationalDelta));
+
   let total7dVolume = 0;
 
   for (let j = 0; j < forecastDays; j++) {
@@ -1094,6 +1133,21 @@ export function generateForecast(
     }
     const adaptiveAdjustmentLitres = Number((ensemble - rawEnsemble).toFixed(2));
 
+    // Apply Excel Holiday Calendar demand impact % if configured (e.g. Holi/Diwali dip or Dhanteras surge)
+    let festivalAdjustmentLitres = 0;
+    if (festival?.impactPct !== undefined && Number.isFinite(festival.impactPct) && festival.impactPct !== 0) {
+      const preFestival = ensemble;
+      ensemble = Math.max(0, ensemble * (1 + festival.impactPct / 100));
+      festivalAdjustmentLitres = Number((ensemble - preFestival).toFixed(2));
+    }
+
+    // Apply near-term station operational adjustment (Day 1 = 100%, Day 2 = 50%, Day 3 = 20%)
+    const opTaper = j === 0 ? 1 : j === 1 ? 0.5 : j === 2 ? 0.2 : 0;
+    const stationStatusAdjustmentLitres = opTaper > 0 && clampedDay1OpDelta !== 0
+      ? Number((clampedDay1OpDelta * opTaper).toFixed(2))
+      : 0;
+    ensemble = Math.max(0, ensemble + stationStatusAdjustmentLitres);
+
     const horizonFactor = 1.0 + j * 0.05;
     const festivalRangeFactor = festName ? 1.5 : 1;
     const uncertainty = recentStd * horizonFactor * festivalRangeFactor;
@@ -1132,7 +1186,10 @@ export function generateForecast(
       raw_ensemble: Number(rawEnsemble.toFixed(2)),
       adaptive_adjustment_litres: adaptiveAdjustmentLitres,
       festival_name: festName,
+      festival_impact: festival?.impact,
+      festival_adjustment_litres: festivalAdjustmentLitres || undefined,
       festival_note: festival?.note,
+      station_status_adjustment_litres: stationStatusAdjustmentLitres || undefined,
     });
 
     extendedActuals.push(p50);
@@ -1209,6 +1266,27 @@ export function generateForecast(
         return `${signal.station_name} (${signal.erp_code}) sold ${Math.abs(signal.change_litres).toLocaleString('en-IN', { maximumFractionDigits: 0 })} L ${changeDirection} its prior 7-day average (${signal.sale_qty.toLocaleString('en-IN', { maximumFractionDigits: 0 })} L vs ${signal.prior_7d_avg.toLocaleString('en-IN', { maximumFractionDigits: 0 })} L); remark: "${signal.remark}"`;
       }).join('; ')}. These remarks are recorded operational context and may help explain the deviation.`
       : ' Adaptive feedback: this day’s residual difference has been incorporated into recency-weighted model weights and EWMA bias damping.';
+    const normalizedRemarks = stationRemarkSignals.map(signal => signal.remark.trim().toLowerCase());
+    let reason: string;
+    if (stationRemarkSignals.length > 0) {
+      const categories = new Set<string>();
+      for (const remark of normalizedRemarks) {
+        if (/license|permit|compliance|renew/.test(remark)) categories.add('License/compliance stop');
+        else if (/stock|supply|tank|shortage|out of stock|unavailable/.test(remark)) categories.add('Stock or supply issue');
+        else if (/salesperson|sales person|staff|manpower|tm|data|report/.test(remark)) categories.add('Salesperson or reporting/data issue');
+        else if (/sale stop|commercial|closed|shutdown|stop/.test(remark)) categories.add('Commercial/sale stop');
+        else if (remark) categories.add(`Recorded remark: ${remark}`);
+      }
+      reason = categories.size > 0
+        ? [...categories].slice(0, 3).join('; ')
+        : 'Station-level operational exception recorded';
+    } else if (Math.abs(differencePct) < 1) {
+      reason = 'No material prediction error';
+    } else if (outcome.day_name === 'Saturday' || outcome.day_name === 'Sunday') {
+      reason = 'Weekend demand pattern or residual seasonal movement';
+    } else {
+      reason = 'Model weighting and calendar-pattern disagreement';
+    }
 
     return {
       date: outcome.target_date,
@@ -1223,6 +1301,7 @@ export function generateForecast(
       predicted_weekday: outcome.predicted_weekday,
       closest_model: closestModel?.[0].replace(/_/g, ' ') ?? 'Unavailable',
       closest_model_prediction: closestModel?.[1] ?? 0,
+      reason,
       adaptive_correction_litres: outcome.adaptive_correction_litres,
       source: outcome.source,
       explanation: `${explanation}${remarkContext}`,
@@ -1332,11 +1411,82 @@ export function generateForecast(
     `Trained on all ${daysAvailable} historical day(s) present in PostgreSQL (${firstHistoryDate} to ${lastHistoryDate}).`
   );
 
+  // Build weekly forecast vs actual accuracy trend (most recent 8 calendar weeks)
+  const weekBuckets = new Map<
+    string,
+    { start: string; end: string; days: number; actual: number; pred: number; absErr: number; signedErr: number }
+  >();
+  for (const wf of backtest.walkForwardOutcomes) {
+    const dt = new Date(`${wf.target_date}T00:00:00Z`);
+    if (Number.isNaN(dt.getTime())) continue;
+    const dayOfWeek = dt.getUTCDay();
+    const diffToMonday = (dayOfWeek + 6) % 7;
+    const monday = new Date(dt.getTime() - diffToMonday * 86400000);
+    const weekKey = monday.toISOString().slice(0, 10);
+    const bucket = weekBuckets.get(weekKey) ?? {
+      start: wf.target_date,
+      end: wf.target_date,
+      days: 0,
+      actual: 0,
+      pred: 0,
+      absErr: 0,
+      signedErr: 0,
+    };
+    if (wf.target_date < bucket.start) bucket.start = wf.target_date;
+    if (wf.target_date > bucket.end) bucket.end = wf.target_date;
+    bucket.days += 1;
+    bucket.actual += wf.actual_sale_qty;
+    bucket.pred += wf.predicted_ensemble;
+    bucket.absErr += Math.abs(wf.predicted_ensemble - wf.actual_sale_qty);
+    bucket.signedErr += wf.predicted_ensemble - wf.actual_sale_qty;
+    weekBuckets.set(weekKey, bucket);
+  }
+
+  const fmtShort = (iso: string) => {
+    const d = new Date(`${iso}T00:00:00Z`);
+    return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', timeZone: 'UTC' });
+  };
+  const weeklyAccuracy = Array.from(weekBuckets.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .slice(-8)
+    .map(([, b]) => {
+      const wape = b.actual > 0 ? Number(((b.absErr / b.actual) * 100).toFixed(2)) : 0;
+      const bias = b.actual > 0 ? Number(((b.signedErr / b.actual) * 100).toFixed(2)) : 0;
+      return {
+        week_label: `${fmtShort(b.start)} – ${fmtShort(b.end)}`,
+        start_date: b.start,
+        end_date: b.end,
+        scored_days: b.days,
+        actual_litres: Math.round(b.actual),
+        predicted_litres: Math.round(b.pred),
+        wape_pct: wape,
+        accuracy_pct: Number(Math.max(0, 100 - wape).toFixed(1)),
+        bias_pct: bias,
+      };
+    });
+
+  const operationalAdjustment =
+    maintenanceStationCount > 0 || openStockoutCount > 0 || dispatchedRecoveryCount > 0
+      ? {
+          maintenance_stations: maintenanceStationCount,
+          open_stockout_stations: openStockoutCount,
+          dispatched_recovery_stations: dispatchedRecoveryCount,
+          day1_adjustment_litres: Number(clampedDay1OpDelta.toFixed(2)),
+          summary: `Station status adjustment applied: ${maintenanceStationCount} maintenance, ${openStockoutCount} unresolved dry-out risk, ${dispatchedRecoveryCount} tanker-dispatched recovery (${clampedDay1OpDelta >= 0 ? '+' : ''}${Math.round(clampedDay1OpDelta).toLocaleString('en-IN')} L on Day 1).`,
+        }
+      : undefined;
+
+  if (operationalAdjustment) {
+    insights.push(operationalAdjustment.summary);
+  }
+
+  const holidayMeta = getHolidayCalendarSummary();
+
   return {
     insufficient: false,
     days_available: daysAvailable,
     horizon_days: forecastDays,
-    predicted_total_7d: total7dVolume,
+    predicted_total_7d: Number(total7dVolume.toFixed(2)),
     mape_ensemble: ensembleMape,
     mape_linear: linMape,
     mape_holt_winters: hwMape,
@@ -1375,6 +1525,14 @@ export function generateForecast(
     forecast: forecastPoints,
     recent_forecast_outcomes: recentForecastOutcomes,
     adaptive_learning: adaptiveLearningSummary,
+    weekly_accuracy: weeklyAccuracy,
+    operational_adjustment: operationalAdjustment,
+    holiday_calendar_meta: {
+      source_file: holidayMeta.sourceFile,
+      total_holidays: holidayMeta.totalHolidays,
+      years_covered: holidayMeta.yearsCovered,
+      updated_at: holidayMeta.updatedAt,
+    },
     models_metrics: {
       linear: { mape: linMape, rmse: rootMeanSquaredError(backtest.squared.linear) },
       holt_winters: { mape: hwMape, rmse: rootMeanSquaredError(backtest.squared.holt_winters) },

@@ -70,6 +70,7 @@ export const AllReportsDirectory: React.FC<AllReportsDirectoryProps> = ({
     { num: 30, id: 'r30', title: 'Zero-Sale & Exception Registry', category: 'Diagnostics', desc: 'Interactive zero-sale and operational exception register with stated station remarks.', directTab: 'briefing' },
     { num: 31, id: 'r31', title: 'Closing Dip & Stockout Alerts', category: 'Operations', desc: 'Interactive closing dip and <3-day stock-cover alerts with rolling burn rates.', directTab: 'dispatch' },
     { num: 32, id: 'r32', title: 'Tanker Replenishment Dispatch Generator', category: 'Operations', desc: 'Automated 7.5 KL / 10 KL / 20 KL AutoLPG tanker dispatch allocation and manifest exporter.', directTab: 'dispatch' },
+    { num: 33, id: 'r33', title: 'AI Strategic Decision & Growth Potential Advisor', category: 'Executive', desc: 'Zero-assumption CMD, Sales, Logistics & Data Analyst decision engine with State/TM/Station potential and proof verification (Google Gemini).', directTab: 'ai_advisor' },
   ];
 
   const categories = ['ALL', 'Executive', 'Operations', 'Collections & Realization', 'Forecasting', 'Diagnostics'];

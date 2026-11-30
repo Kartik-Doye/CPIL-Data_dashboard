@@ -4,6 +4,7 @@ coverage/
 .wwebjs_auth/
 .wwebjs_cache/
 .runtime_settings.json
+.ai_recommendations_cache.json
 .env
 .env.*
 !.env.example

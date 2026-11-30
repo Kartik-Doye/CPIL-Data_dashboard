@@ -17,6 +17,8 @@ import {
 import {
   disconnectWhatsAppClient,
   getWhatsAppSessionState,
+  getWhatsAppStatus,
+  hasSavedSessionOnDisk,
   initializeWhatsAppClient,
   isWhatsAppPairingInProgress,
   isWhatsAppSessionProfileLockError,
@@ -349,6 +351,7 @@ export function initWhatsAppAutomation(
         // Fall back to default message if DB telemetry is unavailable
       }
     }
+    const waHealth = getWhatsAppStatus();
     res.json({
       targetPhoneNumber,
       dailyMessageText: previewMessage,
@@ -356,6 +359,11 @@ export function initWhatsAppAutomation(
       qrCodeData: currentQrCode,
       connectionError,
       scheduledTime: WHATSAPP_SCHEDULE_LABEL,
+      socketState: waHealth.socketState,
+      socketHealthy: waHealth.socketHealthy,
+      lastSocketHealthyAt: waHealth.lastSocketHealthyAt,
+      lastSentAt: waHealth.lastSentAt,
+      hasSavedSession: hasSavedSessionOnDisk(),
     });
   });
 
