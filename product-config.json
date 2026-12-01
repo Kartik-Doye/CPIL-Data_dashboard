@@ -62,7 +62,21 @@
       "MS": "MH",
       "AP": "TG",
       "KAR": "KA",
-      "RAJ": "RJ"
+      "KKA": "KA",
+      "RAJ": "RJ",
+      "ELANGO R": "TN",
+      "TAMIL NADU": "TN",
+      "TAMILNADU": "TN",
+      "MAHARASHTRA": "MH",
+      "TELANGANA": "TG",
+      "ANDHRA PRADESH": "TG",
+      "KARNATAKA": "KA",
+      "RAJASTHAN": "RJ",
+      "MADHYA PRADESH": "MP",
+      "WEST BENGAL": "WB",
+      "GUJARAT": "GJ",
+      "UTTAR PRADESH": "UP",
+      "HARYANA": "HR"
     },
     "statusBands": {
       "achievedPct": 100,

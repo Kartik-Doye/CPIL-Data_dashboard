@@ -318,7 +318,15 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
 
     const stateHistoryRows = await query<{ state: string; date: string; sale_qty: number; nominal_rsp?: number }>(`
       SELECT
-        COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state) AS state,
+        CASE 
+          WHEN UPPER(TRIM(COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state))) IN ('ELANGO R', 'ELANGO') THEN 'TN'
+          WHEN UPPER(TRIM(COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state))) = 'KKA' THEN 'KA'
+          WHEN UPPER(TRIM(COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state))) = 'KAR' THEN 'KA'
+          WHEN UPPER(TRIM(COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state))) = 'MS' THEN 'MH'
+          WHEN UPPER(TRIM(COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state))) = 'AP' THEN 'TG'
+          WHEN UPPER(TRIM(COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state))) = 'RAJ' THEN 'RJ'
+          ELSE COALESCE(m.to_state, ${hasStationContactMapping ? "NULLIF(TRIM(cm.state), ''), " : ''}s.state)
+        END AS state,
         s.sale_date::text AS date,
         SUM(s.sale_qty)::float AS sale_qty,
         (
@@ -485,10 +493,12 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
     const stations: StationRecord[] = latestStations.map((r: any, i: number) => {
       const erpKey = String(r.erp_code || '').trim().toUpperCase();
       const excelStationMeta = tmTargetDaily?.stationMetaByErp[erpKey];
+      const fallbackState = excelStationMeta?.state || (r.tm && /elango/i.test(r.tm) ? 'TN' : undefined);
+      const normalizedState = normalizeStateCode(r.state, fallbackState);
       const resolvedTm =
         r.tm && r.tm !== 'No TM'
           ? r.tm
-          : excelStationMeta?.tm || 'No TM';
+          : excelStationMeta?.tm || (/elango/i.test(r.state) ? 'Elango R' : 'No TM');
       const ssName = excelStationMeta?.ss || '';
       const saleDateStr = r.sale_date ? r.sale_date.slice(0, 10) : new Date().toISOString().slice(0, 10);
       const stationRecent7d = recent7dByStation.get(r.erp_code) ?? [
@@ -634,7 +644,7 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
         alds_name: r.alds_name,
         type: r.type,
         coordinator: r.coordinator,
-        state: normalizeStateCode(r.state),
+        state: normalizedState,
         tm: resolvedTm,
         tank_cap: r.tank_cap || PRODUCT_CONFIG.analytics.defaultTankCapacity,
         sale_qty: saleQty,

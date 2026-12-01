@@ -15,11 +15,43 @@ import productConfig from '../../../product-config.json';
 
 export const STATE_MAP: Record<string, string> = {
   ...productConfig.analytics.stateMap,
+  'ELANGO R': 'TN',
+  'KKA': 'KA',
+  'KAR': 'KA',
+  'MS': 'MH',
+  'AP': 'TG',
+  'RAJ': 'RJ',
+  'TAMIL NADU': 'TN',
+  'TAMILNADU': 'TN',
+  'MAHARASHTRA': 'MH',
+  'TELANGANA': 'TG',
+  'ANDHRA PRADESH': 'TG',
+  'KARNATAKA': 'KA',
+  'RAJASTHAN': 'RJ',
+  'MADHYA PRADESH': 'MP',
+  'WEST BENGAL': 'WB',
+  'GUJARAT': 'GJ',
+  'UTTAR PRADESH': 'UP',
+  'HARYANA': 'HR',
 };
 
-export function normalizeStateCode(raw: string): string {
+export const VALID_INDIAN_STATES = new Set<string>([
+  'MH', 'KA', 'TN', 'TG', 'RJ', 'MP', 'WB', 'GJ', 'UP', 'HR',
+  'DL', 'PB', 'KL', 'OD', 'CG', 'BR', 'JH', 'AS', 'GA', 'UK',
+  'HP', 'JK', 'TR', 'ML', 'MN', 'NL', 'MZ', 'AR', 'SK', 'PY',
+  'CH', 'AN', 'DN', 'DD', 'LD', 'LA'
+]);
+
+export function normalizeStateCode(raw: string, fallbackState?: string): string {
   const s = (raw || '').trim().toUpperCase();
-  return STATE_MAP[s] || s || 'OTHER';
+  if (STATE_MAP[s]) return STATE_MAP[s];
+  if (VALID_INDIAN_STATES.has(s)) return s;
+  if (fallbackState) {
+    const fb = (fallbackState || '').trim().toUpperCase();
+    if (STATE_MAP[fb]) return STATE_MAP[fb];
+    if (VALID_INDIAN_STATES.has(fb)) return fb;
+  }
+  return 'OTHER';
 }
 
 export interface VDaily {

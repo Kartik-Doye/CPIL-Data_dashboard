@@ -525,9 +525,34 @@ export function verifyAndGroundAiOutput(
       'Supply Chain',
       'Pricing',
     ];
-    const scopeType: PersonaRecommendation['scope_type'] = allowedScopes.includes(raw.scope_type as any)
+    let scopeType: PersonaRecommendation['scope_type'] = allowedScopes.includes(raw.scope_type as any)
       ? (raw.scope_type as PersonaRecommendation['scope_type'])
       : 'Station';
+
+    // Guard against AI labeling TM as State or non-state string in state field
+    let cardState = raw.state || primaryEv.state;
+    let cardTm = raw.tm || primaryEv.tm;
+
+    if (primaryEv.id.startsWith('EV-TM-') || (cardTm && /elango/i.test(cardTm)) || (cardState && /elango/i.test(cardState))) {
+      if (scopeType === 'State') {
+        scopeType = 'TM';
+      }
+      if (cardState && /elango/i.test(cardState)) {
+        cardTm = 'Elango R';
+        cardState = 'TN';
+      }
+    }
+    if (cardState) {
+      const upperSt = cardState.trim().toUpperCase();
+      if (upperSt === 'KKA' || upperSt === 'KAR') cardState = 'KA';
+      else if (upperSt === 'MS') cardState = 'MH';
+      else if (upperSt === 'AP') cardState = 'TG';
+      else if (upperSt === 'RAJ') cardState = 'RJ';
+      else if (upperSt === 'ELANGO R') {
+        cardState = 'TN';
+        cardTm = 'Elango R';
+      }
+    }
 
     accepted.push({
       id: `AI-${finalPersona.toUpperCase()}-${idx + 1}`,
@@ -537,8 +562,8 @@ export function verifyAndGroundAiOutput(
       scope_type: scopeType,
       target_entity: String(raw.target_entity || primaryEv.subject).trim(),
       erp_code: raw.erp_code || primaryEv.erp_code,
-      state: raw.state || primaryEv.state,
-      tm: raw.tm || primaryEv.tm,
+      state: cardState,
+      tm: cardTm,
       decision_title: title,
       action_plan: actionPlan,
       reason_why: reasonWhy,
@@ -648,6 +673,9 @@ function buildAdvisorPrompt(evidencePack: EvidencePack): string {
 
   return [
     `You are the Proof-Only Strategic Decision Advisor for GO Gas (${evidencePack.network_summary.total_stations} Auto-LPG stations across India).`,
+    `CRITICAL ENTITY DISCIPLINE:`,
+    `- Territory Managers (TM, e.g. Elango R in State TN, Ruturaj G in State MH, Praveen Kumar in State KA) are PEOPLE managing stations in a State. They are NEVER states. NEVER refer to a TM name as a State, and NEVER set scope_type: "State" for a Territory Manager.`,
+    `- Valid Indian States are: MH, KA, TN, TG, RJ, MP, WB. If a station or TM is in Tamil Nadu, the state is TN and the TM is Elango R (or another TM).`,
     `STRICT ZERO-ASSUMPTION RULES (ENFORCED BY SERVER-SIDE ALL-NUMBERS CHECKER):`,
     `1. THE AI NEVER DOES THE MATHS. Every single number (including %, days, ₹/L, station counts, litres, and ₹) in EVERY field (both English and Hindi "hi") MUST appear in the cited Evidence Record(s) in "evidence_ids". Even ONE invented number (e.g. "raise 18%" or "after 3 days") causes immediate card rejection.`,
     `2. Put general non-numeric operational advice (e.g. "verify physical dip gauge before decanting") ONLY inside "standard_operating_practice" (which contains NO numbers).`,

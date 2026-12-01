@@ -562,16 +562,23 @@ export function saveRuntimeEmailConfig(cfg: RuntimeEmailConfig): void {
 
 export function getEmailConfigStatus() {
   const disk = readDiskEmailConfig();
-  const sender = (disk.senderEmail || process.env.REPORT_SENDER_EMAIL || process.env.SMTP_USER || '').trim();
-  const recipientsRaw = (disk.recipientEmails || process.env.REPORT_RECIPIENT_EMAILS || process.env.SMTP_TO || '').trim();
+  const envSender = process.env.REPORT_SENDER_EMAIL || process.env.SMTP_USER || '';
+  const envRecipients = process.env.REPORT_RECIPIENT_EMAILS || process.env.SMTP_TO || '';
+  const envCc = process.env.REPORT_CC_EMAILS || process.env.SMTP_CC;
+  const envPass = process.env.REPORT_SENDER_APP_PASSWORD || process.env.SMTP_PASS || '';
+
+  const sender = (envSender || disk.senderEmail || '').trim();
+  const recipientsRaw = (envRecipients || disk.recipientEmails || '').trim();
   const recipients = recipientsRaw.split(',').map((e) => e.trim()).filter(Boolean);
   const ccRaw = (
-    disk.ccEmails !== undefined
-      ? disk.ccEmails
-      : process.env.REPORT_CC_EMAILS || process.env.SMTP_CC || ''
+    envCc !== undefined
+      ? envCc
+      : disk.ccEmails !== undefined
+        ? disk.ccEmails
+        : ''
   ).trim();
   const ccList = ccRaw.split(',').map((e) => e.trim()).filter(Boolean);
-  const hasPassword = Boolean((disk.appPassword || process.env.REPORT_SENDER_APP_PASSWORD || process.env.SMTP_PASS || '').replace(/\s/g, ''));
+  const hasPassword = Boolean((envPass || disk.appPassword || '').replace(/\s/g, ''));
   return {
     configured: Boolean(sender && recipients.length > 0 && hasPassword),
     senderEmail: sender,
@@ -589,19 +596,28 @@ export function isEmailConfigured(): boolean {
 
 export function readEmailConfig() {
   const disk = readDiskEmailConfig();
-  const sender = (disk.senderEmail || process.env.REPORT_SENDER_EMAIL || process.env.SMTP_USER)?.trim();
-  const recipients = (disk.recipientEmails || process.env.REPORT_RECIPIENT_EMAILS || process.env.SMTP_TO)
-    ?.split(',')
+  const envSender = process.env.REPORT_SENDER_EMAIL || process.env.SMTP_USER || '';
+  const envRecipients = process.env.REPORT_RECIPIENT_EMAILS || process.env.SMTP_TO || '';
+  const envCc = process.env.REPORT_CC_EMAILS || process.env.SMTP_CC;
+  const envPass = process.env.REPORT_SENDER_APP_PASSWORD || process.env.SMTP_PASS || '';
+
+  const sender = (envSender || disk.senderEmail || '').trim();
+  const recipients = (envRecipients || disk.recipientEmails || '')
+    .split(',')
     .map((email) => email.trim())
     .filter(Boolean);
-  const ccSource = disk.ccEmails !== undefined
-    ? disk.ccEmails
-    : process.env.REPORT_CC_EMAILS || process.env.SMTP_CC || '';
+  const ccSource = (
+    envCc !== undefined
+      ? envCc
+      : disk.ccEmails !== undefined
+        ? disk.ccEmails
+        : ''
+  ).trim();
   const cc = ccSource
     .split(',')
     .map((email) => email.trim())
     .filter(Boolean);
-  const password = (disk.appPassword || process.env.REPORT_SENDER_APP_PASSWORD || process.env.SMTP_PASS)?.replace(/\s/g, '');
+  const password = (envPass || disk.appPassword || '').replace(/\s/g, '');
 
   if (!sender || !recipients?.length || !password) {
     throw new Error(

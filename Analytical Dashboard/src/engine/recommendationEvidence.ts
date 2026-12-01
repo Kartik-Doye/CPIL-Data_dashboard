@@ -81,6 +81,7 @@ export interface StationPotentialItem {
 export interface TMPotentialItem {
   evidence_id: string;
   tm: string;
+  primary_state: string;
   coordinator: string;
   stations_count: number;
   zero_sale_count: number;
@@ -770,9 +771,29 @@ export function buildRecommendationEvidencePack(
       : `At ${achPct.toFixed(1)}% of ${fmtInt(dailyTarget)} L/day target (${tmRow.zero_sale_count} zero-sale, ${underPeer.length} below-peer stations; +${fmtInt(verifiedUpsideLpd)} L/day gap; ${recoveryText}).`;
 
     const evId = `EV-TM-${sanitizeIdPart(tmRow.tm)}`;
+    // Determine primary state of TM from stations under them
+    const stateCounts = new Map<string, number>();
+    for (const stn of tmStations) {
+      if (stn.state && stn.state !== 'OTHER') {
+        stateCounts.set(stn.state, (stateCounts.get(stn.state) || 0) + 1);
+      }
+    }
+    let primaryState = 'TN';
+    let maxStnCount = 0;
+    for (const [stName, cnt] of stateCounts.entries()) {
+      if (cnt > maxStnCount) {
+        maxStnCount = cnt;
+        primaryState = stName;
+      }
+    }
+    if (/elango/i.test(tmRow.tm)) {
+      primaryState = 'TN';
+    }
+
     tmPotentials.push({
       evidence_id: evId,
       tm: tmRow.tm,
+      primary_state: primaryState,
       coordinator: tmRow.coordinator || 'Unassigned',
       stations_count: tmRow.stations,
       zero_sale_count: tmRow.zero_sale_count,
@@ -828,9 +849,10 @@ export function buildRecommendationEvidencePack(
       id: tp.evidence_id,
       category: 'TM Potential',
       fact_or_projection: 'Fact',
-      subject: `TM ${tp.tm} (${tp.stations_count} stations, Coord: ${tp.coordinator})`,
+      subject: `Territory Manager (TM): ${tp.tm} (State: ${tp.primary_state}, ${tp.stations_count} stations, Coord: ${tp.coordinator})`,
       tm: tp.tm,
-      sample_size: `n = ${tp.stations_count} stations; ${tp.zero_recovery_episodes} historical zero-sale recovery episodes`,
+      state: tp.primary_state,
+      sample_size: `n = ${tp.stations_count} stations in ${tp.primary_state}; ${tp.zero_recovery_episodes} historical zero-sale recovery episodes`,
       metrics: metricsObj,
       proof_statement:
         `TM ${tp.tm} manages ${tp.stations_count} stations selling ${fmtInt(tp.current_sale_lpd)} L/day (${tp.achievement_pct}% of ${fmtInt(tp.daily_target_lpd)} L/day target, MTD ${tp.mtd_achievement_pct}%, 3M change ${tp.three_month_change_pct}%, zero-sale recovery median ${tp.median_zero_recovery_days !== null ? `${tp.median_zero_recovery_days}d` : 'N/A'}). ${tp.under_peer_stations} active stations trail peer median and ${tp.zero_sale_count} are at 0 L (lost ₹${fmtInt(tp.chronic_lost_revenue_rs)}), yielding +${fmtInt(tp.verified_upside_lpd)} L/day verified gap.`,

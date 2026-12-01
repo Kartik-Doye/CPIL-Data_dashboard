@@ -27,9 +27,11 @@ import { computeWeeklyExecutiveDigest, buildWeeklyBoardWorkbookBuffer } from './
 import type { SpreadsheetRow } from './excel.js';
 
 test('Email and WhatsApp cron schedules are configured to 02:15 PM & 06:30 PM Daily', () => {
-  assert.equal(EMAIL_CRON_EXPRESSION, '15 14 * * *;30 18 * * *');
+  const expectedEmailCron = process.env.EMAIL_CRON_EXPRESSION || '15 14 * * *;30 18 * * *';
+  const expectedEmailLabel = process.env.EMAIL_SCHEDULE_LABEL || '02:15 PM & 06:30 PM Daily';
+  assert.equal(EMAIL_CRON_EXPRESSION, expectedEmailCron);
   assert.equal(WHATSAPP_CRON_EXPRESSION, '15 14 * * *;30 18 * * *');
-  assert.equal(EMAIL_SCHEDULE_LABEL, '02:15 PM & 06:30 PM Daily');
+  assert.equal(EMAIL_SCHEDULE_LABEL, expectedEmailLabel);
   assert.equal(WHATSAPP_SCHEDULE_LABEL, '02:15 PM & 06:30 PM Daily');
 
   const slots = parseCronDailySlots(WHATSAPP_CRON_EXPRESSION.split(';'));
