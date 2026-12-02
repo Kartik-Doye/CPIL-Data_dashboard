@@ -18,6 +18,9 @@ import {
   hasSavedSessionOnDisk,
   setWhatsAppRecipients,
   sendWhatsAppMessage,
+  setWhatsAppInboundHandler,
+  extractInboundSenderPhone,
+  processWhatsAppInboundEvent,
 } from './whatsappService.js';
 import { classifyZeroSaleReason, escapeCsvCell } from './formatting.js';
 
@@ -402,4 +405,69 @@ test('cleanStaleSessionLocks removes unlocked lockfile and SingletonLock files a
   assert.equal(fs.existsSync(lockfile), false);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('extractInboundSenderPhone resolves @c.us and @lid mapped numbers while rejecting groups/broadcast/unresolved @lid', () => {
+  assert.equal(extractInboundSenderPhone('919876543210@c.us'), '919876543210@c.us');
+  assert.equal(extractInboundSenderPhone('919876543210@s.whatsapp.net'), '919876543210@s.whatsapp.net');
+  assert.equal(extractInboundSenderPhone('1234567890@lid', '919876543210@c.us'), '919876543210@c.us');
+  assert.equal(extractInboundSenderPhone('1234567890@lid', null, '919876543210'), '919876543210');
+  assert.equal(extractInboundSenderPhone('1234567890@lid', null, null), '');
+  assert.equal(extractInboundSenderPhone('120363000111@g.us', '919876543210@c.us'), '');
+  assert.equal(extractInboundSenderPhone('status@broadcast', '919876543210@c.us'), '');
+});
+
+test('processWhatsAppInboundEvent guards self/group/status/unresolved-@lid and replies with sendSeen: false', async () => {
+  const sentMessages: Array<{ chatId: string; content: string; options?: Record<string, unknown> }> = [];
+  const handledCalls: Array<{ fromPhone: string; body: string }> = [];
+
+  const mockClient = {
+    getContactLidAndPhone: async (ids: string[]) =>
+      ids[0] === '888777666@lid' ? [{ lid: '888777666@lid', pn: '919876543210@c.us' }] : [],
+    sendMessage: async (chatId: string, content: string, options?: Record<string, unknown>) => {
+      sentMessages.push({ chatId, content, options });
+      return {};
+    },
+  };
+
+  setWhatsAppInboundHandler(async (input) => {
+    handledCalls.push({ fromPhone: input.fromPhone, body: input.body });
+    return {
+      receivedAt: '2026-12-01T06:00:00.000Z',
+      senderPhone: input.fromPhone,
+      normalizedPhone: '919876543210',
+      authorized: input.body !== 'IGNORE',
+      commandType: '1',
+      replySent: input.body === 'IGNORE' ? undefined : 'Confirmed!',
+      mutatedDb: input.body !== 'IGNORE',
+    };
+  });
+
+  try {
+    // Ignored cases: fromMe, isStatus, broadcast, @g.us, empty body, unresolved @lid
+    await processWhatsAppInboundEvent({ from: '919876543210@c.us', body: '1', fromMe: true }, mockClient);
+    await processWhatsAppInboundEvent({ from: '919876543210@c.us', body: '1', isStatus: true }, mockClient);
+    await processWhatsAppInboundEvent({ from: '919876543210@c.us', body: '1', broadcast: true }, mockClient);
+    await processWhatsAppInboundEvent({ from: '120363001@g.us', body: '1' }, mockClient);
+    await processWhatsAppInboundEvent({ from: '919876543210@c.us', body: '   ' }, mockClient);
+    await processWhatsAppInboundEvent({ from: '999000111@lid', body: '1' }, mockClient);
+    assert.equal(handledCalls.length, 0);
+    assert.equal(sentMessages.length, 0);
+
+    // Unmapped / no reply returned -> no sendMessage call
+    await processWhatsAppInboundEvent({ from: '919876543210@c.us', body: 'IGNORE' }, mockClient);
+    assert.equal(handledCalls.length, 1);
+    assert.equal(sentMessages.length, 0);
+
+    // Valid @lid with resolved PN forwards resolved phone and replies on original chat JID with sendSeen: false
+    await processWhatsAppInboundEvent({ from: '888777666@lid', body: '1' }, mockClient);
+    assert.equal(handledCalls.length, 2);
+    assert.equal(handledCalls[1].fromPhone, '919876543210@c.us');
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].chatId, '888777666@lid');
+    assert.equal(sentMessages[0].content, 'Confirmed!');
+    assert.deepEqual(sentMessages[0].options, { sendSeen: false, waitUntilMsgSent: true });
+  } finally {
+    setWhatsAppInboundHandler(null);
+  }
 });

@@ -65,7 +65,7 @@ const formatCurrency = (val) => {
   return `₹${formatNumber(num, 0)}`;
 };
 
-async function buildBriefingFromTelemetry(data) {
+async function buildBriefingFromTelemetry(data, aiReport) {
   const dateStr = data.date || new Date().toISOString().slice(0, 10);
   const totalVolume = formatNumber(data.total_sale_qty);
   const totalRevenue = formatCurrency(data.total_collection);
@@ -74,6 +74,12 @@ async function buildBriefingFromTelemetry(data) {
   const activeCount = data.stations_with_sale || 0;
   const totalCount = data.stations_total || 0;
   const zeroCount = data.zero_sale_count || 0;
+
+  const fastestTms = [...(data.tm_summary || [])]
+    .filter(t => t.tm && t.tm !== 'No TM' && (t.daily_target || 0) > 0)
+    .sort((a, b) => (b.efficiency_pct || 0) - (a.efficiency_pct || 0))
+    .slice(0, 5);
+  const aiRecs = (aiReport && Array.isArray(aiReport.recommendations)) ? aiReport.recommendations.slice(0, 5) : [];
 
   const nextForecast = data.forecast?.forecast?.[0];
   const tomorrowForecastStr = nextForecast ? `${formatNumber(nextForecast.predicted_qty)} L` : 'N/A';
@@ -89,13 +95,15 @@ Operational Date: ${dateStr}
 Generated At: ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })} IST
 ───────────────────────────────────────────────────────────────────
 
-1. NETWORK SALES & REVENUE SNAPSHOT
+1. TOTAL SALES & REVENUE SNAPSHOT
 • Total Sales Volume   : ${totalVolume} Litres
 • Gross Collections    : ${totalRevenue} (₹${formatNumber(data.total_collection, 0)})
 • Effective Realization : ${effectiveRsp}/L (Nominal RSP: ${nominalRsp}/L)
 • Collection Gap       : ₹${(data.collection_gap_per_l || 0).toFixed(2)}/L
 • Reporting Network    : ${activeCount}/${totalCount} Active Stations (${zeroCount} Zero-Sale)
 • Free Sale (Testing)  : ${formatNumber(data.total_free_sale_litres || 0)} L (${formatCurrency(data.total_free_sale_rupees || 0)})
+${fastestTms.length > 0 ? `• Fastest Target TMs   : ${fastestTms.map(t => `${t.tm} (${t.efficiency_pct}% daily, ${t.mtd_achievement_pct || t.efficiency_pct}% MTD)`).join(', ')}` : ''}
+${aiRecs.length > 0 ? `\nAI STRATEGIC RECOMMENDATIONS (${aiReport.model_used || 'Gemini'}):\n${aiRecs.map((r, i) => `${i + 1}. [${r.priority}] ${r.decision_title}: ${r.action_plan}`).join('\n')}\n` : ''}
 
 2. DEMAND OUTLOOK (AI ENSEMBLE FORECAST)
 • Tomorrow's Predicted Volume : ${tomorrowForecastStr}
@@ -322,8 +330,15 @@ async function main() {
     process.exit(1);
   }
 
-  // 2. Generate email content
-  const briefing = await buildBriefingFromTelemetry(telemetry);
+  // 2. Fetch AI Strategic Recommendations & generate email content
+  let aiReport = null;
+  try {
+    const recUrl = new URL('/api/recommendations', dashboardUrl).toString();
+    aiReport = await fetchJson(recUrl);
+  } catch (err) {
+    log(`Notice: AI recommendations endpoint unavailable (${err.message}); continuing.`);
+  }
+  const briefing = await buildBriefingFromTelemetry(telemetry, aiReport);
   log(`Generated Briefing Subject: "${briefing.subject}"`);
 
   // 3. Send email via Nodemailer

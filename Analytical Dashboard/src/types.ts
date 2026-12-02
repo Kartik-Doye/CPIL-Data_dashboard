@@ -85,6 +85,10 @@ export interface StationRecord {
   zero_sale_sla_tier?: string;
   estimated_lost_litres?: number;
   estimated_lost_revenue_rs?: number;
+  tm_phone?: string;
+  coordinator_phone?: string;
+  ss_phone?: string;
+  latest_field_notes?: StationFieldNote[];
 }
 
 export interface StateSummary {
@@ -135,6 +139,14 @@ export interface TMSummary {
   required_asking_rate_l_per_day?: number;
   projected_eom_sale_qty?: number;
   projected_eom_achievement_pct?: number;
+  primary_state?: string;
+  tm_phone?: string;
+  rank?: number;
+  rank_delta?: number | null;
+  rank_delta_label?: string;
+  streak_days?: number;
+  next_rank_gap_litres?: number | null;
+  next_rank_gap_label?: string | null;
 }
 
 export interface TypeSummary {
@@ -486,6 +498,12 @@ export interface ExecutiveTelemetry {
     tm_avg_targets: Record<string, number>;
     station_targets: Record<string, number>;
   };
+  action_ledger?: ActionLedgerSummary;
+  net_contribution?: NetContributionSummary;
+  cash_risk?: CashRiskSummary;
+  morning_stories?: MorningStoryCard[];
+  tm_gamification?: TmGamificationData;
+  recent_field_notes?: StationFieldNote[];
 }
 
 export interface WhatIfInput {
@@ -603,4 +621,292 @@ export interface SimulationResult {
     efficiency_gain: number;
     growth_gain: number;
   };
+}
+
+// =========================================================================
+// R1: Action Memory & Promises vs. Reality Accountability Ledger
+// =========================================================================
+export type ActionLedgerStatus = 'OPEN' | 'CLOSED';
+
+export interface ActionLedgerItem {
+  id?: number;
+  action_key: string;
+  recommendation_id?: string | null;
+  persona?: string | null;
+  priority: string;
+  scope_type?: string | null;
+  target_entity: string;
+  erp_code?: string | null;
+  state?: string | null;
+  tm?: string | null;
+  coordinator?: string | null;
+  owner: string;
+  decision_title: string;
+  action_plan?: string | null;
+  first_flagged_date: string;
+  last_seen_date: string;
+  status: ActionLedgerStatus;
+  ignored_days: number;
+  daily_impact_rs: number;
+  daily_impact_litres: number;
+  cumulative_loss_rs: number;
+  cumulative_loss_litres: number;
+  recovered_rs: number;
+  recovered_litres: number;
+  closed_date?: string | null;
+  closed_reason?: string | null;
+  evidence_ids?: string[];
+  counter_label?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ActionLedgerSummary {
+  asOfDate: string;
+  closedCount: number;
+  closedRecoveredLitres: number;
+  closedRecoveredRs: number;
+  ignoredCount: number;
+  day2PlusIgnoredCount: number;
+  dailyBledRs: number;
+  cumulativeLossRs: number;
+  items: ActionLedgerItem[];
+}
+
+// =========================================================================
+// R2: Net Contribution ₹, Cash-in-Hand Risk & 60-Second Morning Stories
+// =========================================================================
+export interface MissingDataFlag {
+  field: string;
+  scope: 'network' | 'station';
+  erp_code?: string;
+  alds_name?: string;
+  reason: string;
+  impact: string;
+}
+
+export interface NetContributionStationItem {
+  erp_code: string;
+  alds_name: string;
+  state: string;
+  tm: string;
+  type: string;
+  sale_qty: number;
+  gross_margin_per_litre: number;
+  gross_margin_rs: number;
+  scheme_discount_rs: number;
+  diff_rs: number;
+  free_sale_rupees: number;
+  net_contribution_rs: number;
+  net_contribution_per_litre: number;
+  scheme_ho_variance_rs: number | null;
+}
+
+export interface NetContributionSummary {
+  asOfDate: string;
+  totalSaleLitres: number;
+  grossMarginRs: number | null;
+  totalSchemeDiscountRs: number;
+  totalDiffRs: number;
+  totalFreeSaleRs: number;
+  netContributionRs: number | null;
+  netContributionPerLitre: number | null;
+  purchaseCostAvailable: boolean;
+  marginBasis: 'operating_model_proxy' | 'unavailable';
+  topPositiveStations: NetContributionStationItem[];
+  topMarginDragStations: NetContributionStationItem[];
+  missing_data_flags: MissingDataFlag[];
+}
+
+export interface CashRiskStationItem {
+  erp_code: string;
+  alds_name: string;
+  state: string;
+  tm: string;
+  coordinator: string;
+  net_total_collection: number;
+  paytm: number;
+  net_cash_collection: number;
+  cash_pct: number;
+  digital_pct: number;
+  prior_7d_digital_pct: number;
+  cash_spike_pct: number;
+  collection_check: number;
+  risk_level: 'High' | 'Elevated' | 'Normal';
+  risk_reasons: string[];
+}
+
+export interface CashRiskSummary {
+  asOfDate: string;
+  totalCollectionRs: number;
+  totalDigitalRs: number;
+  totalCashExposureRs: number;
+  networkCashPct: number;
+  networkDigitalPct: number;
+  highRiskStationCount: number;
+  digitalToCashShiftCount: number;
+  collectionMismatchCount: number;
+  flaggedStations: CashRiskStationItem[];
+  missing_data_flags: MissingDataFlag[];
+}
+
+export type MorningStoryCategory =
+  | 'record_breaker'
+  | 'biggest_crash'
+  | 'rank_climber'
+  | 'cash_red_flag'
+  | 'dry_out_countdown';
+
+export interface MorningStoryCard {
+  id: string;
+  category: MorningStoryCategory;
+  title: string;
+  headline: string;
+  metricLabel: string;
+  metricValue: string;
+  subtext: string;
+  entityName: string;
+  erp_code?: string;
+  tm?: string;
+  state?: string;
+  severity: 'positive' | 'warning' | 'critical' | 'info';
+  hasSufficientData: boolean;
+  insufficientDataReason?: string;
+}
+
+// =========================================================================
+// R3: Two-Way WhatsApp Reply Bot & Station 360 Field Notes
+// =========================================================================
+export type WhatsAppInboundCommandType = '1' | '2' | 'MY' | 'UNKNOWN';
+
+export interface StationFieldNote {
+  id?: number;
+  note_date: string;
+  erp_code: string;
+  station_name?: string | null;
+  tm?: string | null;
+  sender_phone: string;
+  sender_role: 'TM' | 'COORDINATOR' | string;
+  command_type: '1' | '2' | 'MY';
+  action_status?: string | null;
+  reason_text?: string | null;
+  created_at: string;
+}
+
+export interface WhatsAppInboundResult {
+  receivedAt: string;
+  senderPhone: string;
+  normalizedPhone: string | null;
+  authorized: boolean;
+  mappedName?: string;
+  mappedRole?: 'TM' | 'COORDINATOR';
+  commandType: WhatsAppInboundCommandType;
+  erpCode?: string;
+  replySent?: string;
+  mutatedDb: boolean;
+  errorMessage?: string;
+}
+
+// =========================================================================
+// R4: Live TM Gamification & Instant Excel Upload Anomaly Alarm
+// =========================================================================
+export interface TmWeeklyTrophy {
+  award: 'TM of the Week' | 'Turnaround TM' | 'Digital Champion';
+  tm: string;
+  state?: string;
+  metricLabel: string;
+  metricValue: string;
+  summaryLine: string;
+}
+
+export interface TmGamificationEntry {
+  tm: string;
+  primaryState: string;
+  rank: number;
+  previousRank: number | null;
+  rankDelta: number | null;
+  rankDeltaLabel: string;
+  streakDays: number;
+  streakLabel: string;
+  nextRankTm: string | null;
+  nextRankGapLitres: number | null;
+  nextRankGapStations: number | null;
+  nextRankGapLabel: string | null;
+  mtdPct: number;
+  digitalPct: number;
+  totalSaleQty: number;
+  dailyTarget: number;
+}
+
+export interface TmGamificationData {
+  asOfDate: string;
+  previousDate: string | null;
+  entries: TmGamificationEntry[];
+  trophies: TmWeeklyTrophy[];
+  trophyPeriodLabel: string;
+}
+
+export interface IngestionVerdictAlert {
+  type: 'day1_zero_sale' | 'scheme_jump' | 'tm_mtd_milestone';
+  severity: 'critical' | 'warning' | 'positive';
+  title: string;
+  detail: string;
+  erp_code?: string;
+  tm?: string;
+  state?: string;
+}
+
+export interface IngestionVerdict {
+  saleDate: string;
+  elapsedMs: number;
+  insertedRows: number;
+  totalLitres: number;
+  day1ZeroSaleStations: Array<{
+    erp_code: string;
+    alds_name: string;
+    state: string;
+    tm: string;
+    prior_sale_qty: number;
+  }>;
+  schemeJumps: Array<{
+    erp_code: string;
+    alds_name: string;
+    state: string;
+    tm: string;
+    current_scheme: number;
+    prior_scheme: number;
+    jump_rs: number;
+  }>;
+  tmMtdMilestones: Array<{
+    tm: string;
+    state: string;
+    mtd_pct: number;
+    milestone_pct: number;
+  }>;
+  alerts: IngestionVerdictAlert[];
+}
+
+// =========================================================================
+// Station History (Station 360 Drawer / API Contract)
+// =========================================================================
+export interface StationHistoryRow {
+  date: string;
+  sale_qty: number;
+  collection: number;
+  nominal_rsp: number;
+  effective_rsp: number;
+  closing_dip: number;
+  paytm: number;
+  free_sale_litres: number;
+  remark: string;
+}
+
+export interface StationHistoryResponse {
+  erp_code: string;
+  history: StationHistoryRow[];
+  field_notes?: StationFieldNote[];
+  latest_action?: {
+    status: string;
+    note: string;
+    updatedAt: string;
+  } | null;
 }

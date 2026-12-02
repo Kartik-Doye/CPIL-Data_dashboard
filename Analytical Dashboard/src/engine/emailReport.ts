@@ -13,10 +13,14 @@ import type {
   StockoutRiskStation,
   TMSummary,
 } from '../types.js';
-import { buildExecutiveBriefingBody } from './executiveBriefing.js';
+import {
+  buildExecutiveBriefingBody,
+  type ExecutiveBriefingRecommendationInput,
+} from './executiveBriefing.js';
 import { classifyZeroSaleReason } from './formatting.js';
 import { getStatePeriodView, getTMPeriodView } from './analyticsViews.js';
 import { recommendTanker } from './tanker.js';
+import { generateExecutiveRecommendations } from './recommendationAdvisor.js';
 
 type ExecutiveEmailTelemetry = Omit<
   Pick<
@@ -125,7 +129,8 @@ export async function buildStationWorkbook(
       | 'free_sale_litres'
       | 'rolling_7d_burn'
     >>>;
-  }
+  },
+  recommendationReport?: ExecutiveBriefingRecommendationInput,
 ): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'GO Gas Executive Suite';
@@ -291,6 +296,8 @@ export async function buildStationWorkbook(
     { header: 'Avg Daily / Station (L)', key: 'avg', width: 22 },
     { header: 'Zero-Sale Stations', key: 'zero', width: 18 },
     { header: 'Target Achievement (%)', key: 'eff', width: 24 },
+    { header: 'MTD Pace (%)', key: 'mtd_pace', width: 16 },
+    { header: 'Projected EOM (%)', key: 'eom_proj', width: 18 },
     { header: 'MTD Sold (L)', key: 'mtd_sold', width: 18 },
     { header: 'Monthly Target (L)', key: 'monthly_target', width: 20 },
     { header: 'Required Asking Rate (L/d)', key: 'asking_rate', width: 24 },
@@ -301,7 +308,13 @@ export async function buildStationWorkbook(
   tmSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
   tmSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
 
-  const tmSummary = telemetry.tm_summary ?? getTMPeriodView(telemetry.all_stations as StationRecord[]);
+  const tmSummaryRaw = telemetry.tm_summary ?? getTMPeriodView(telemetry.all_stations as StationRecord[]);
+  const tmSummary = [...tmSummaryRaw].sort(
+    (a, b) =>
+      (b.efficiency_pct ?? 0) - (a.efficiency_pct ?? 0) ||
+      (b.mtd_achievement_pct ?? 0) - (a.mtd_achievement_pct ?? 0) ||
+      b.total_sale_qty - a.total_sale_qty,
+  );
   tmSummary.forEach((tmRow, idx) => {
     const dailyTarget = tmRow.daily_target ?? 0;
     const variance = tmRow.target_variance_qty ?? (tmRow.total_sale_qty - dailyTarget);
@@ -316,6 +329,8 @@ export async function buildStationWorkbook(
       avg: tmRow.avg_daily_sale,
       zero: tmRow.zero_sale_count,
       eff: tmRow.efficiency_pct,
+      mtd_pace: tmRow.mtd_achievement_pct ?? tmRow.efficiency_pct,
+      eom_proj: tmRow.projected_eom_achievement_pct ?? tmRow.efficiency_pct,
       mtd_sold: tmRow.mtd_sale_qty ?? tmRow.total_sale_qty,
       monthly_target: tmRow.monthly_target ?? dailyTarget * 30,
       asking_rate: tmRow.required_asking_rate_l_per_day ?? 0,
@@ -365,12 +380,70 @@ export async function buildStationWorkbook(
     }
   }
 
+  // Sheet 5: AI Strategic Recommendations (when available)
+  if (recommendationReport && recommendationReport.recommendations.length > 0) {
+    const aiSheet = workbook.addWorksheet('AI Recommendations', {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+    aiSheet.columns = [
+      { header: 'Persona', key: 'persona', width: 18 },
+      { header: 'Priority', key: 'priority', width: 16 },
+      { header: 'Scope', key: 'scope', width: 14 },
+      { header: 'Target Entity', key: 'entity', width: 28 },
+      { header: 'Decision Title', key: 'title', width: 38 },
+      { header: 'Action Plan', key: 'action', width: 46 },
+      { header: 'Reason Why', key: 'reason', width: 42 },
+      { header: 'Proof Summary', key: 'proof', width: 42 },
+      { header: 'Evidence IDs', key: 'evidence', width: 26 },
+      { header: 'Expected 30-Day Impact (Projection)', key: 'impact', width: 44 },
+      { header: 'Confidence', key: 'confidence', width: 16 },
+      { header: 'Owner', key: 'owner', width: 26 },
+    ];
+    aiSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    aiSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF5B21B6' } };
+
+    const personaMap: Record<string, string> = {
+      cmd: 'CMD / Board',
+      sales: 'Sales Head',
+      logistics: 'Logistics Hub',
+      analyst: 'Data Analyst',
+    };
+    for (const rec of recommendationReport.recommendations) {
+      aiSheet.addRow({
+        persona: personaMap[rec.persona] || rec.persona,
+        priority: rec.priority,
+        scope: rec.scope_type,
+        entity: rec.target_entity,
+        title: rec.decision_title,
+        action: rec.action_plan,
+        reason: rec.reason_why,
+        proof: rec.proof_summary,
+        evidence: (rec.evidence_ids || []).join(', '),
+        impact: rec.what_happens_if_done.narrative,
+        confidence: `${rec.confidence} (${rec.confidence_score}/100)`,
+        owner: rec.owner,
+      });
+    }
+  }
+
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
-export function buildExecutiveEmail(telemetry: ExecutiveEmailTelemetry) {
+export function buildExecutiveEmail(
+  telemetry: ExecutiveEmailTelemetry,
+  recommendationReport?: ExecutiveBriefingRecommendationInput,
+) {
   const reportDate = formatReportDate(telemetry.date);
-  const briefing = buildExecutiveBriefingBody(telemetry);
+  const tmSummaryList = telemetry.tm_summary
+    ?? (telemetry.all_stations && telemetry.all_stations.length > 0
+      ? getTMPeriodView(telemetry.all_stations)
+      : []);
+  const telemetryWithTm = tmSummaryList.length > 0 && !telemetry.tm_summary
+    ? { ...telemetry, tm_summary: tmSummaryList }
+    : telemetry;
+
+  const fullTextBriefing = buildExecutiveBriefingBody(telemetryWithTm, recommendationReport);
+  const coreHtmlBriefing = buildExecutiveBriefingBody(telemetryWithTm);
   const sectionHeadingColors = new Map([
     ['🟢 *PERFORMANCE*', '#15803d'],
     ['🟠 *EXCEPTIONS*', '#c2410c'],
@@ -381,7 +454,7 @@ export function buildExecutiveEmail(telemetry: ExecutiveEmailTelemetry) {
     /\*([^*]+)\*/g,
     `<strong style="color:${color}">$1</strong>`,
   );
-  const lines = briefing.text.split('\n');
+  const lines = coreHtmlBriefing.text.split('\n');
   const htmlParts: string[] = [];
   let sectionColor = '#1d4ed8';
   let sectionRows: string[] = [];
@@ -447,7 +520,7 @@ export function buildExecutiveEmail(telemetry: ExecutiveEmailTelemetry) {
             <th style="padding:8px;border:1px solid #cbd5e1">State</th>
             <th style="padding:8px;border:1px solid #cbd5e1;text-align:right">Stations</th>
             <th style="padding:8px;border:1px solid #cbd5e1;text-align:right">Zero Sale</th>
-            <th style="padding:8px;border:1px solid #cbd5e1;text-align:right">Sales (L)</th>
+            <th style="padding:8px;border:1px solid #cbd5e1;text-align:right">Total Sales (L)</th>
             <th style="padding:8px;border:1px solid #cbd5e1;text-align:right">Collections (₹)</th>
             <th style="padding:8px;border:1px solid #cbd5e1;text-align:right">Eff RSP</th>
           </tr>
@@ -468,36 +541,85 @@ export function buildExecutiveEmail(telemetry: ExecutiveEmailTelemetry) {
     `
     : '';
 
-  const tmSummaryList = telemetry.tm_summary
-    ?? (telemetry.all_stations && telemetry.all_stations.length > 0
-      ? getTMPeriodView(telemetry.all_stations)
-      : []);
+  const sortedTmSummary = [...tmSummaryList].sort(
+    (a, b) =>
+      (b.efficiency_pct ?? 0) - (a.efficiency_pct ?? 0) ||
+      (b.mtd_achievement_pct ?? 0) - (a.mtd_achievement_pct ?? 0) ||
+      b.total_sale_qty - a.total_sale_qty,
+  );
+  const fastestTargetTms = sortedTmSummary.filter((t) => t.tm && t.tm !== 'No TM' && (t.daily_target ?? 0) > 0).slice(0, 5);
 
-  const tmTableHtml = tmSummaryList.length > 0
+  const fastestTmHtml = fastestTargetTms.length > 0
     ? `
-      <h2 style="margin:24px 0 8px;font-size:13px;color:#0f172a;text-transform:uppercase;letter-spacing:0.5px">🎯 TM Daily Target &amp; 3-Month Trend Scorecard</h2>
+      <h2 style="margin:24px 0 8px;font-size:13px;color:#065f46;text-transform:uppercase;letter-spacing:0.5px">🏆 Fastest Target-Achieving TMs (Daily &amp; Monthly Pace Leaders)</h2>
+      <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-bottom:18px">
+        <thead>
+          <tr style="background:#065f46;color:#ffffff;text-align:left">
+            <th style="padding:7px;border:1px solid #a7f3d0">Rank</th>
+            <th style="padding:7px;border:1px solid #a7f3d0">TM Name</th>
+            <th style="padding:7px;border:1px solid #a7f3d0;text-align:right">Stns Met Tgt</th>
+            <th style="padding:7px;border:1px solid #a7f3d0;text-align:right">Actual / Daily Tgt (L)</th>
+            <th style="padding:7px;border:1px solid #a7f3d0;text-align:right">Daily %</th>
+            <th style="padding:7px;border:1px solid #a7f3d0;text-align:right">MTD Pace %</th>
+            <th style="padding:7px;border:1px solid #a7f3d0;text-align:right">EOM Proj %</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${fastestTargetTms.map((t, idx) => {
+      const tgt = t.daily_target ?? 0;
+      const pct = t.efficiency_pct ?? 0;
+      const mtdPace = t.mtd_achievement_pct ?? pct;
+      const eomProj = t.projected_eom_achievement_pct ?? mtdPace;
+      const stnsMet = t.stations_met_target !== undefined ? `${t.stations_met_target}/${t.stations}` : `${t.stations}`;
+      const badge = idx === 0 ? '🥇 #1' : idx === 1 ? '🥈 #2' : idx === 2 ? '🥉 #3' : `#${idx + 1}`;
+      const rowBg = pct >= 100 ? '#ecfdf5' : '#ffffff';
+      return `
+            <tr style="background:${rowBg}">
+              <td style="padding:6px 7px;border:1px solid #d1fae5;font-weight:bold;color:#065f46">${badge}</td>
+              <td style="padding:6px 7px;border:1px solid #d1fae5;font-weight:bold">${escapeHtml(t.tm)}</td>
+              <td style="padding:6px 7px;border:1px solid #d1fae5;text-align:right">${stnsMet}</td>
+              <td style="padding:6px 7px;border:1px solid #d1fae5;text-align:right;font-weight:bold">${number(t.total_sale_qty)} / ${number(tgt)}</td>
+              <td style="padding:6px 7px;border:1px solid #d1fae5;text-align:right;font-weight:bold;color:${pct >= 100 ? '#047857' : '#1d4ed8'}">${pct}%</td>
+              <td style="padding:6px 7px;border:1px solid #d1fae5;text-align:right;font-weight:bold;color:${mtdPace >= 100 ? '#047857' : '#334155'}">${mtdPace}%</td>
+              <td style="padding:6px 7px;border:1px solid #d1fae5;text-align:right;color:${eomProj >= 100 ? '#047857' : '#475569'}">${eomProj}%</td>
+            </tr>
+            `;
+    }).join('')}
+        </tbody>
+      </table>
+    `
+    : '';
+
+  const tmTableHtml = sortedTmSummary.length > 0
+    ? `
+      <h2 style="margin:24px 0 8px;font-size:13px;color:#0f172a;text-transform:uppercase;letter-spacing:0.5px">🎯 TM Daily Target &amp; 3-Month Trend Scorecard (Ranked by Target Pace)</h2>
       <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-bottom:18px">
         <thead>
           <tr style="background:#1e1b4b;color:#ffffff;text-align:left">
+            <th style="padding:7px;border:1px solid #cbd5e1">Rank</th>
             <th style="padding:7px;border:1px solid #cbd5e1">TM Name</th>
             <th style="padding:7px;border:1px solid #cbd5e1;text-align:right">Daily Target (L)</th>
             <th style="padding:7px;border:1px solid #cbd5e1;text-align:right">Actual Sold (L)</th>
             <th style="padding:7px;border:1px solid #cbd5e1;text-align:right">% Achieved</th>
+            <th style="padding:7px;border:1px solid #cbd5e1;text-align:right">MTD Pace %</th>
             <th style="padding:7px;border:1px solid #cbd5e1;text-align:right">3-Mo Trend</th>
             <th style="padding:7px;border:1px solid #cbd5e1;text-align:right">Digital / Cash %</th>
           </tr>
         </thead>
         <tbody>
-          ${tmSummaryList.map((t) => {
+          ${sortedTmSummary.map((t, idx) => {
       const tgt = t.daily_target ?? 0;
       const pct = t.efficiency_pct ?? 0;
+      const mtdPace = t.mtd_achievement_pct ?? pct;
       const trend3m = t.three_month_change_pct ?? 0;
       return `
-            <tr>
+            <tr style="background:${pct >= 100 ? '#f0fdf4' : '#ffffff'}">
+              <td style="padding:6px 7px;border:1px solid #e2e8f0;color:#475569">#${idx + 1}</td>
               <td style="padding:6px 7px;border:1px solid #e2e8f0;font-weight:bold">${escapeHtml(t.tm)}</td>
               <td style="padding:6px 7px;border:1px solid #e2e8f0;text-align:right">${number(tgt)}</td>
               <td style="padding:6px 7px;border:1px solid #e2e8f0;text-align:right;font-weight:bold">${number(t.total_sale_qty)}</td>
               <td style="padding:6px 7px;border:1px solid #e2e8f0;text-align:right;font-weight:bold;color:${pct >= 100 ? '#15803d' : pct >= 90 ? '#1d4ed8' : '#b91c1c'}">${pct}%</td>
+              <td style="padding:6px 7px;border:1px solid #e2e8f0;text-align:right;color:${mtdPace >= 100 ? '#15803d' : '#334155'}">${mtdPace}%</td>
               <td style="padding:6px 7px;border:1px solid #e2e8f0;text-align:right;color:${trend3m < 0 ? '#b91c1c' : '#15803d'}">${trend3m > 0 ? '+' : ''}${trend3m}%</td>
               <td style="padding:6px 7px;border:1px solid #e2e8f0;text-align:right">${t.digital_pct ?? 0}% Dig / ${t.cash_pct ?? 0}% Cash</td>
             </tr>
@@ -508,10 +630,63 @@ export function buildExecutiveEmail(telemetry: ExecutiveEmailTelemetry) {
     `
     : '';
 
+  const personaMetaMap: Record<string, { label: string; color: string; bg: string }> = {
+    cmd: { label: 'CMD / Board Direction', color: '#92400e', bg: '#fef3c7' },
+    sales: { label: 'Sales Head (State / TM / Station)', color: '#065f46', bg: '#d1fae5' },
+    logistics: { label: 'Logistics Hub & Tank Supply', color: '#075985', bg: '#e0f2fe' },
+    analyst: { label: 'Data Analyst & Proof Audit', color: '#3730a3', bg: '#e0e7ff' },
+  };
+
+  const aiRecommendationsHtml =
+    recommendationReport && recommendationReport.recommendations.length > 0
+      ? `
+      <h2 style="margin:26px 0 8px;font-size:13px;color:#5b21b6;text-transform:uppercase;letter-spacing:0.5px">✨ AI Strategic Recommendations (${recommendationReport.engine_used === 'gemini' ? `Google Gemini: ${escapeHtml(recommendationReport.model_used)} • Proof-Verified` : 'Verified Evidence Engine'})</h2>
+      ${
+        recommendationReport.executive_board_memo
+          ? `<div style="background:#f5f3ff;border-left:4px solid #6d28d9;padding:10px 12px;margin:0 0 12px;font-size:12.5px;color:#1e1b4b"><strong>Executive Board Memo:</strong> ${escapeHtml(recommendationReport.executive_board_memo)}</div>`
+          : ''
+      }
+      <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:18px">
+        <thead>
+          <tr style="background:#4c1d95;color:#ffffff;text-align:left">
+            <th style="width:26%;padding:8px;border:1px solid #cbd5e1">Persona &amp; Decision</th>
+            <th style="width:42%;padding:8px;border:1px solid #cbd5e1">Recommended Action &amp; Verified Proof</th>
+            <th style="width:32%;padding:8px;border:1px solid #cbd5e1">Expected 30-Day Impact &amp; Owner</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${recommendationReport.recommendations.map((rec) => {
+        const pm = personaMetaMap[rec.persona] || { label: rec.persona.toUpperCase(), color: '#334155', bg: '#f1f5f9' };
+        const evIds = (rec.evidence_ids || []).join(', ');
+        return `
+            <tr>
+              <td style="vertical-align:top;padding:8px;border:1px solid #e2e8f0">
+                <div style="display:inline-block;padding:2px 6px;border-radius:4px;background:${pm.bg};color:${pm.color};font-size:10.5px;font-weight:bold;margin-bottom:4px">${escapeHtml(pm.label)} • ${escapeHtml(rec.priority)}</div>
+                <div style="font-weight:bold;color:#0f172a;margin-top:2px">${escapeHtml(rec.decision_title)}</div>
+                <div style="font-size:11px;color:#64748b;margin-top:2px">${escapeHtml(rec.target_entity)}</div>
+              </td>
+              <td style="vertical-align:top;padding:8px;border:1px solid #e2e8f0">
+                <div style="color:#0f172a;margin-bottom:4px"><strong>Action:</strong> ${escapeHtml(rec.action_plan)}</div>
+                <div style="color:#334155;font-size:11.5px;margin-bottom:3px"><strong>Why:</strong> ${escapeHtml(rec.reason_why)}</div>
+                <div style="color:#475569;font-size:11px"><strong>Proof:</strong> ${escapeHtml(rec.proof_summary)}${evIds ? ` <span style="color:#6d28d9;font-family:monospace">[${escapeHtml(evIds)}]</span>` : ''}</div>
+              </td>
+              <td style="vertical-align:top;padding:8px;border:1px solid #e2e8f0">
+                <div style="color:#0f172a;font-size:11.5px;margin-bottom:4px">${escapeHtml(rec.what_happens_if_done.narrative)}</div>
+                <div style="font-size:11px;color:#475569"><strong>Owner:</strong> ${escapeHtml(rec.owner)}</div>
+                <div style="font-size:10.5px;color:#047857;margin-top:2px"><strong>Confidence:</strong> ${escapeHtml(rec.confidence)} (${rec.confidence_score}/100)</div>
+              </td>
+            </tr>
+            `;
+      }).join('')}
+        </tbody>
+      </table>
+      `
+      : '';
+
   return {
     subject: `GO Gas Daily Operations Brief | ${reportDate}`,
-    text: `${briefing.text}\n\nThanks,\n`,
-    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlParts.join('')}${stateTableHtml}${tmTableHtml}<p style="margin:24px 0 8px">Thanks,</p><p style="margin:0"><img src="cid:kartik-signature" alt="Kartik Doye email signature" width="416" style="display:block;width:416px;max-width:100%;height:auto"></p></div>`,
+    text: `${fullTextBriefing.text}\n\nThanks,\n`,
+    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlParts.join('')}${aiRecommendationsHtml}${fastestTmHtml}${stateTableHtml}${tmTableHtml}<p style="margin:24px 0 8px">Thanks,</p><p style="margin:0"><img src="cid:kartik-signature" alt="Kartik Doye email signature" width="416" style="display:block;width:416px;max-width:100%;height:auto"></p></div>`,
   };
 }
 
@@ -635,7 +810,11 @@ export function readEmailConfig() {
 
 export async function sendExecutiveBriefing(telemetry: ExecutiveTelemetry) {
   const { sender, recipients, cc, password } = readEmailConfig();
-  const email = buildExecutiveEmail(telemetry);
+  const recommendationReport = await generateExecutiveRecommendations(telemetry).catch((err) => {
+    console.warn(`[EMAIL] AI recommendation fallback during briefing dispatch: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  });
+  const email = buildExecutiveEmail(telemetry, recommendationReport);
   const transporter = nodemailer.createTransport({
     service: 'gmail',
     auth: { user: sender, pass: password },
@@ -656,7 +835,7 @@ export async function sendExecutiveBriefing(telemetry: ExecutiveTelemetry) {
       cid: 'kartik-signature',
     }, {
       filename: `GO-Gas-Station-Detail-${telemetry.date}.xlsx`,
-      content: await buildStationWorkbook(telemetry),
+      content: await buildStationWorkbook(telemetry, recommendationReport),
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     }],
   });
@@ -680,11 +859,13 @@ export async function sendWeeklyExecutiveDigest(
     next_7d_forecast_litres: number;
     chronic_zero_count_3d_plus: number;
     chronic_lost_revenue_rs: number;
+    top_tms?: Array<{ tm: string; sale_qty: number; efficiency_pct: number; mtd_pct: number }>;
   },
   weeklyWorkbookBuffer: Buffer,
   pdfBuffer?: Buffer,
 ) {
   const { sender, recipients, cc, password } = readEmailConfig();
+  const recommendationReport = await generateExecutiveRecommendations(telemetry).catch(() => undefined);
   const transporter = nodemailer.createTransport({
     service: 'gmail',
     auth: { user: sender, pass: password },
@@ -699,6 +880,31 @@ export async function sendWeeklyExecutiveDigest(
       ? `${weeklyHtmlSummary.wow_collection_pct >= 0 ? '+' : ''}${weeklyHtmlSummary.wow_collection_pct}% WoW`
       : 'N/A';
 
+  const fastestWeeklyTms = (telemetry.tm_summary || [])
+    .filter((t) => t.tm && t.tm !== 'No TM' && (t.daily_target ?? 0) > 0)
+    .sort((a, b) => (b.efficiency_pct ?? 0) - (a.efficiency_pct ?? 0))
+    .slice(0, 5);
+  const fastestTmSummaryStr = fastestWeeklyTms.length > 0
+    ? fastestWeeklyTms
+        .map((t) => `${escapeHtml(t.tm)} (${t.efficiency_pct}% daily • ${t.mtd_achievement_pct ?? t.efficiency_pct}% MTD pace)`)
+        .join(', ')
+    : 'N/A';
+
+  const weeklyAiHtml =
+    recommendationReport && recommendationReport.recommendations.length > 0
+      ? `
+        <h3 style="margin:18px 0 8px;font-size:13px;color:#5b21b6;text-transform:uppercase">✨ AI Strategic Recommendations (${recommendationReport.engine_used === 'gemini' ? `Google Gemini: ${escapeHtml(recommendationReport.model_used)}` : 'Verified Evidence'})</h3>
+        <table style="width:100%;border-collapse:collapse;font-size:12px">
+          ${recommendationReport.recommendations.slice(0, 4).map((rec) => `
+            <tr>
+              <td style="padding:7px 8px;border:1px solid #e2e8f0;font-weight:600;width:34%">${escapeHtml(rec.decision_title)}<div style="font-size:10.5px;color:#6d28d9;font-weight:normal">${escapeHtml(rec.priority)} • ${escapeHtml(rec.owner)}</div></td>
+              <td style="padding:7px 8px;border:1px solid #e2e8f0">${escapeHtml(rec.action_plan)}<div style="font-size:11px;color:#475569;margin-top:2px"><strong>Impact:</strong> ${escapeHtml(rec.what_happens_if_done.narrative)}</div></td>
+            </tr>
+          `).join('')}
+        </table>
+      `
+      : '';
+
   const html = `
     <div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;color:#0f172a">
       <div style="background:#0f172a;color:#ffffff;padding:18px 22px;border-radius:10px 10px 0 0">
@@ -707,12 +913,14 @@ export async function sendWeeklyExecutiveDigest(
       </div>
       <div style="border:1px solid #cbd5e1;border-top:none;padding:18px 22px;border-radius:0 0 10px 10px">
         <table style="width:100%;border-collapse:collapse;font-size:13px">
-          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">7-Day Sales Volume</td><td style="padding:8px;border:1px solid #e2e8f0">${number(weeklyHtmlSummary.this_7d_litres)} L (${escapeHtml(wowVol)})</td></tr>
+          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">7-Day Total Sales</td><td style="padding:8px;border:1px solid #e2e8f0">${number(weeklyHtmlSummary.this_7d_litres)} L (${escapeHtml(wowVol)})</td></tr>
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">7-Day Net Collections</td><td style="padding:8px;border:1px solid #e2e8f0">₹${number(weeklyHtmlSummary.this_7d_collection)} (${escapeHtml(wowColl)} • Digital ${weeklyHtmlSummary.this_7d_digital_pct}%)</td></tr>
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">MTD Target Pace &amp; EOM Landing</td><td style="padding:8px;border:1px solid #e2e8f0">${weeklyHtmlSummary.mtd_achieved_pct}% Achieved • EOM Projected: ${weeklyHtmlSummary.projected_eom_pct}%</td></tr>
+          <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600;color:#065f46">Fastest Target-Achieving TMs</td><td style="padding:8px;border:1px solid #e2e8f0;color:#065f46;font-weight:600">${fastestTmSummaryStr}</td></tr>
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">Next 7-Day Demand Forecast</td><td style="padding:8px;border:1px solid #e2e8f0">${number(weeklyHtmlSummary.next_7d_forecast_litres)} L</td></tr>
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">Chronic Zero-Sale Stations (&ge;3 Days)</td><td style="padding:8px;border:1px solid #e2e8f0;color:#b91c1c;font-weight:600">${weeklyHtmlSummary.chronic_zero_count_3d_plus} Stations (~₹${number(weeklyHtmlSummary.chronic_lost_revenue_rs)} est. lost revenue)</td></tr>
         </table>
+        ${weeklyAiHtml}
         <p style="font-size:12px;color:#475569;margin-top:14px">Attached: 3-Sheet Weekly Executive Board Workbook (.xlsx)${pdfBuffer ? ' and Executive Dossier (.pdf)' : ''}.</p>
       </div>
     </div>
@@ -738,7 +946,7 @@ export async function sendWeeklyExecutiveDigest(
     to: recipients,
     ...(cc.length > 0 ? { cc } : {}),
     subject: `GO Gas Weekly Executive Board Digest — ${weeklyHtmlSummary.this_week_range}`,
-    text: `GO Gas Weekly Digest (${weeklyHtmlSummary.this_week_range}): 7d Sales ${number(weeklyHtmlSummary.this_7d_litres)} L (${wowVol}), 7d Collections ₹${number(weeklyHtmlSummary.this_7d_collection)}, MTD ${weeklyHtmlSummary.mtd_achieved_pct}% (EOM Proj ${weeklyHtmlSummary.projected_eom_pct}%).`,
+    text: `GO Gas Weekly Digest (${weeklyHtmlSummary.this_week_range}): 7d Total Sales ${number(weeklyHtmlSummary.this_7d_litres)} L (${wowVol}), 7d Collections ₹${number(weeklyHtmlSummary.this_7d_collection)}, MTD ${weeklyHtmlSummary.mtd_achieved_pct}% (EOM Proj ${weeklyHtmlSummary.projected_eom_pct}%).`,
     html,
     attachments,
   });

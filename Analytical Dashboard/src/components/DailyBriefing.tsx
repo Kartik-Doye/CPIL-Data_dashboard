@@ -283,7 +283,7 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data, onOpenWhatsA
               <button
                 onClick={handleSendEmail}
                 disabled={emailSending}
-                title="Sends the current executive summary + 4-sheet Excel workbook to configured recipient(s)."
+                title="Sends Total Sales summary, Fastest Target-Achieving TMs, Gemini AI Strategic Recommendations, and 5-sheet Excel workbook to configured recipient(s)."
                 className="flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-sky-700 hover:bg-sky-600 disabled:bg-slate-400 dark:disabled:bg-slate-700 disabled:text-slate-100 dark:disabled:text-slate-400 text-white transition-colors cursor-pointer disabled:cursor-wait"
               >
                 {emailSending ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <Mail className="w-4 h-4" />}

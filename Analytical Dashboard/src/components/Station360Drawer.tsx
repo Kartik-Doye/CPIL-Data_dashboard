@@ -1,62 +1,87 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import {
   X,
-  Fuel,
   Truck,
   TrendingUp,
-  DollarSign,
   Calendar,
   Download,
   User,
   MapPin,
-  ShieldAlert,
   Loader2,
   Target,
   Wallet,
+  MessageSquare,
+  CheckCircle2,
+  Clock,
 } from 'lucide-react';
-import { StationRecord, StationMonthlySales } from '../types';
+import {
+  StationRecord,
+  StationMonthlySales,
+  StationFieldNote,
+  StationHistoryRow,
+  StationHistoryResponse,
+} from '../types';
 import { fmtQty, fmtCurrency, escapeCsvCell } from '../engine/formatting';
 import { recommendTanker } from '../engine/tanker';
 import { predictStation7dAndDryOut } from '../engine/stationForecast';
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-interface StationHistoryRow {
-  date: string;
-  sale_qty: number;
-  collection: number;
-  nominal_rsp: number;
-  effective_rsp: number;
-  closing_dip: number;
-  paytm: number;
-  free_sale_litres: number;
-  remark: string;
+function maskPhoneForDisplay(rawPhone?: string | null): string {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length <= 4) return '****';
+  return `${digits.slice(0, 3)}****${digits.slice(-3)}`;
+}
+
+function formatIstDateTime(raw?: string | null): string {
+  if (!raw) return '';
+  const parsed = Date.parse(raw);
+  if (Number.isNaN(parsed)) return raw;
+  return `${new Date(parsed).toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })} IST`;
 }
 
 interface Station360DrawerProps {
   station: StationRecord | null;
   onClose: () => void;
   monthlySales?: StationMonthlySales[];
+  stationAction?: StationHistoryResponse['latest_action'];
 }
 
 export const Station360Drawer: React.FC<Station360DrawerProps> = ({
   station,
   onClose,
   monthlySales = [],
+  stationAction,
 }) => {
   const [history, setHistory] = useState<StationHistoryRow[]>([]);
+  const [historyFieldNotes, setHistoryFieldNotes] = useState<StationFieldNote[]>([]);
+  const [latestAction, setLatestAction] = useState<StationHistoryResponse['latest_action']>(null);
   const [loading, setLoading] = useState(false);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   useEffect(() => {
     if (!station) {
       setHistory([]);
+      setHistoryFieldNotes([]);
+      setLatestAction(null);
       return;
     }
     let cancelled = false;
     setLoading(true);
+    setHistoryFieldNotes([]);
+    setLatestAction(null);
+
     fetch(`/api/station/${encodeURIComponent(station.erp_code)}/history`)
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? (res.json() as Promise<StationHistoryResponse>) : null))
       .then((payload) => {
         if (cancelled) return;
         if (payload?.history && Array.isArray(payload.history) && payload.history.length > 0) {
@@ -79,6 +104,28 @@ export const Station360Drawer: React.FC<Station360DrawerProps> = ({
             })),
           );
         }
+
+        if (Array.isArray(payload?.field_notes)) {
+          setHistoryFieldNotes(payload.field_notes);
+        }
+
+        if (payload?.latest_action !== undefined) {
+          setLatestAction(payload.latest_action);
+        } else if (station.sale_date) {
+          fetch(`/api/station-actions?date=${encodeURIComponent(station.sale_date)}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((actionPayload) => {
+              if (cancelled || !actionPayload?.actions || typeof actionPayload.actions !== 'object') return;
+              const actions = actionPayload.actions as Record<string, StationHistoryResponse['latest_action']>;
+              const targetUpper = station.erp_code.trim().toUpperCase();
+              const matched =
+                actions[station.erp_code] ??
+                Object.entries(actions).find(([k]) => k.trim().toUpperCase() === targetUpper)?.[1] ??
+                null;
+              setLatestAction(matched ?? null);
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
         if (!cancelled && station.recent_7d_sales) {
@@ -96,6 +143,21 @@ export const Station360Drawer: React.FC<Station360DrawerProps> = ({
             })),
           );
         }
+        if (!cancelled && station.sale_date) {
+          fetch(`/api/station-actions?date=${encodeURIComponent(station.sale_date)}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((actionPayload) => {
+              if (cancelled || !actionPayload?.actions || typeof actionPayload.actions !== 'object') return;
+              const actions = actionPayload.actions as Record<string, StationHistoryResponse['latest_action']>;
+              const targetUpper = station.erp_code.trim().toUpperCase();
+              const matched =
+                actions[station.erp_code] ??
+                Object.entries(actions).find(([k]) => k.trim().toUpperCase() === targetUpper)?.[1] ??
+                null;
+              setLatestAction(matched ?? null);
+            })
+            .catch(() => {});
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -112,6 +174,36 @@ export const Station360Drawer: React.FC<Station360DrawerProps> = ({
       .filter((m) => m.erp_code === station.erp_code)
       .sort((a, b) => a.month.localeCompare(b.month));
   }, [station, monthlySales]);
+
+  const mergedFieldNotes = useMemo(() => {
+    if (!station) return [];
+    const combined = [...(station.latest_field_notes ?? []), ...historyFieldNotes];
+    const deduped = new Map<string, StationFieldNote>();
+    for (const note of combined) {
+      const key =
+        note.id !== undefined && note.id !== null
+          ? `id:${note.id}`
+          : `${note.note_date}|${note.erp_code.trim().toUpperCase()}|${note.command_type}|${note.created_at}|${note.action_status ?? ''}|${note.reason_text ?? ''}`;
+      if (!deduped.has(key)) {
+        deduped.set(key, note);
+      }
+    }
+    return [...deduped.values()].sort((a, b) => {
+      const tA = Date.parse(a.created_at);
+      const tB = Date.parse(b.created_at);
+      if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+        return tB - tA;
+      }
+      return String(b.note_date || '').localeCompare(String(a.note_date || ''));
+    });
+  }, [station, historyFieldNotes]);
+
+  const effectiveAction = stationAction ?? latestAction;
+  const dispatchedNote = mergedFieldNotes.find(
+    (n) => n.command_type === '1' || n.action_status === 'Tanker Dispatched',
+  );
+  const isTankerDispatched =
+    effectiveAction?.status === 'Tanker Dispatched' || Boolean(dispatchedNote);
 
   if (!station) return null;
 
@@ -453,6 +545,104 @@ export const Station360Drawer: React.FC<Station360DrawerProps> = ({
               </div>
             </div>
           )}
+
+          {/* Field Actions & WhatsApp Reply Log (R3) */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-white dark:bg-slate-950/60">
+            <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <MessageSquare className="w-3.5 h-3.5 text-emerald-500" />
+                <span>Field Actions &amp; WhatsApp Reply Log</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {isTankerDispatched ? (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-700/40">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>Tanker Dispatched</span>
+                  </span>
+                ) : effectiveAction?.status ? (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300">
+                    <Clock className="w-3 h-3" />
+                    <span>{effectiveAction.status}</span>
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="p-3.5 space-y-2.5 text-xs">
+              {(effectiveAction || dispatchedNote) && (
+                <div className="p-2.5 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-800/40 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {isTankerDispatched ? 'Tanker Dispatch Confirmed' : `Action Status: ${effectiveAction?.status}`}
+                    </div>
+                    {(effectiveAction?.note || dispatchedNote?.reason_text) && (
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                        {effectiveAction?.note || dispatchedNote?.reason_text}
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-right text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    <div>{dispatchedNote?.tm || station.tm}</div>
+                    <div>{formatIstDateTime(dispatchedNote?.created_at || effectiveAction?.updatedAt)}</div>
+                  </div>
+                </div>
+              )}
+
+              {mergedFieldNotes.length > 0 ? (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                  {mergedFieldNotes.map((note, idx) => {
+                    const badgeLabel =
+                      note.command_type === '1'
+                        ? 'Tanker Dispatched'
+                        : note.command_type === '2'
+                          ? 'Field Reason'
+                          : 'Rank Check';
+                    const badgeClass =
+                      note.command_type === '1'
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                        : note.command_type === '2'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                          : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300';
+                    const maskedPhone = maskPhoneForDisplay(note.sender_phone);
+                    return (
+                      <div
+                        key={note.id ?? `${note.note_date}-${note.created_at}-${idx}`}
+                        className="py-2 first:pt-0 last:pb-0 flex flex-col gap-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${badgeClass}`}>
+                              {badgeLabel}
+                            </span>
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              {note.tm || station.tm} ({note.sender_role})
+                            </span>
+                            {maskedPhone && (
+                              <span className="font-mono text-[10px] text-slate-400">
+                                {maskedPhone}
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                            {note.note_date} • {formatIstDateTime(note.created_at)}
+                          </span>
+                        </div>
+                        <div className="text-slate-700 dark:text-slate-300 text-xs">
+                          {note.reason_text || note.action_status || badgeLabel}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                !effectiveAction && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    No WhatsApp field replies or dispatch confirmations logged yet.
+                  </p>
+                )
+              )}
+            </div>
+          </div>
 
           {/* Weekday-Aware 7-Day Forward Tank Depletion Schedule */}
           {forward7dSchedule.length > 0 && (

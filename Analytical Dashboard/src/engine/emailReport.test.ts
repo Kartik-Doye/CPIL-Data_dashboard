@@ -30,7 +30,8 @@ test('builds a concise executive email with the same WhatsApp-ready sections', (
   assert.equal(subject, 'GO Gas Daily Operations Brief | 05 Nov 2026');
   assert.match(text, /GO GAS EXECUTIVE MORNING BRIEFING — 05 Nov 2026/);
   assert.match(text, /\*PERFORMANCE\*/);
-  assert.match(text, /Network sales: \*3,42,850\.00 L\* \| Collection: \*₹2,64,33,735\.00\*/);
+  assert.match(text, /Total Sales: \*3,42,850\.00 L\* \| Collection: \*₹2,64,33,735\.00\*/);
+  assert.doesNotMatch(text, /Network sales:/i);
   assert.match(text, /\*EXCEPTIONS\*/);
   assert.match(text, /Stock risk: \*1 CRITICAL\* \(<1 day\), \*1 HIGH\* \(1–2 days\), 0 monitor \(2–3 days\)/);
   assert.match(text, /NEXT-DAY FORECAST — 06 Nov 2026/);
@@ -176,4 +177,170 @@ test('parses and validates CC email addresses alongside To recipients', () => {
     if (prevPass === undefined) delete process.env.REPORT_SENDER_APP_PASSWORD;
     else process.env.REPORT_SENDER_APP_PASSWORD = prevPass;
   }
+});
+
+test('includes Fastest Target-Achieving TMs and Gemini AI Strategic Recommendations in Gmail and Excel workbook', async () => {
+  const sampleAiReport = {
+    engine_used: 'gemini' as const,
+    model_used: 'gemini-2.5-flash',
+    executive_board_memo:
+      'On 2026-11-29, 309 of 316 stations delivered 3,27,164 L, with +1,88,224 L/day peer-benchmarked potential.',
+    recommendations: [
+      {
+        id: 'AI-SALES-1',
+        persona: 'sales' as const,
+        claim_type: 'Fact + Projection' as const,
+        priority: 'P1 - Immediate' as const,
+        scope_type: 'TM' as const,
+        target_entity: 'TM: Praveen Kumar (State KA, 7 Stations)',
+        state: 'KA',
+        tm: 'Praveen Kumar',
+        decision_title: 'Raise TM Praveen Kumar benchmark from 5,121 L to 5,754 L/day',
+        action_plan: 'Revise daily benchmark for TM Praveen Kumar and focus on 3 trailing stations.',
+        reason_why: 'TM Praveen Kumar achieved 112.4% of daily target (5,754 / 5,121 L).',
+        explanation: 'Derived from station peer medians and observed 7-day ceilings.',
+        proof_summary: 'Current: 5,754 L/day vs 5,121 L/day (112.4%, MTD 103.5%).',
+        evidence_ids: ['EV-TM-PRAVEEN_KUMAR', 'EV-METHOD-CAPTURE'],
+        what_happens_if_done: {
+          label: 'Projection' as const,
+          projection_available: true,
+          capture_evidence_id: 'EV-METHOD-CAPTURE',
+          timeline: '30 Days',
+          conservative_litres_30d: 0,
+          stretch_litres_30d: 7628,
+          conservative_rs_30d: 0,
+          stretch_rs_30d: 604538,
+          projection_basis: 'Measured 0%–10% 30-day capture',
+          narrative: 'Projection: closing 0%–10% of gap yields 0–7,628 L over 30 days.',
+        },
+        what_happens_if_ignored: '+2,551 L/day gap remains unaddressed.',
+        confidence: 'High' as const,
+        confidence_score: 90,
+        confidence_breakdown: {
+          score: 90,
+          level: 'High' as const,
+          peers_count: 7,
+          history_days: 90,
+          backtest_mape_pct: 4.2,
+        },
+        owner: 'Sales Head & TM Praveen Kumar',
+        verified_by_guard: true,
+      },
+    ],
+  };
+
+  const tmSummary = [
+    {
+      tm: 'Elango R',
+      coordinator: 'Kalyani',
+      stations: 23,
+      total_sale_qty: 11821,
+      total_collection: 910217,
+      avg_daily_sale: 513.9,
+      zero_sale_count: 1,
+      efficiency_pct: 77,
+      daily_target: 15344,
+      target_variance_qty: -3523,
+      stations_met_target: 5,
+      mtd_achievement_pct: 86.6,
+      monthly_target_achieved_pct: 83.7,
+      projected_eom_achievement_pct: 86.6,
+      three_month_change_pct: 4.2,
+      digital_pct: 38,
+      cash_pct: 62,
+    },
+    {
+      tm: 'Praveen Kumar',
+      coordinator: 'Chandu',
+      stations: 7,
+      total_sale_qty: 5754,
+      total_collection: 443058,
+      avg_daily_sale: 822,
+      zero_sale_count: 0,
+      efficiency_pct: 112.4,
+      daily_target: 5121,
+      target_variance_qty: 633,
+      stations_met_target: 5,
+      mtd_achievement_pct: 103.5,
+      monthly_target_achieved_pct: 99.8,
+      projected_eom_achievement_pct: 103.8,
+      three_month_change_pct: 8.5,
+      digital_pct: 52,
+      cash_pct: 48,
+    },
+  ];
+
+  const { text, html } = buildExecutiveEmail(
+    {
+      date: '2026-11-29',
+      stations_with_sale: 309,
+      stations_total: 316,
+      zero_sale_count: 7,
+      total_sale_qty: 327164,
+      total_collection: 25128886,
+      effective_rsp: 76.81,
+      total_free_sale_litres: 3432,
+      total_paytm_collection: 9100000,
+      tm_summary: tmSummary,
+      forecast: {
+        predicted_total_7d: 2310000,
+        mape_ensemble: 4.0,
+        backtest_days: 60,
+        forecast: [{ date: '2026-11-30', predicted_qty: 332000, p10: 315000, p90: 349000 }],
+      },
+      stockout_risk_stations: [],
+    },
+    sampleAiReport,
+  );
+
+  // 1. Total Sales replaces Network sales
+  assert.match(text, /Total Sales: \*3,27,164\.00 L\*/);
+  assert.doesNotMatch(text, /Network sales:/i);
+  assert.match(html, /Total Sales/);
+
+  // 2. Fastest Target-Achieving TMs ranked first (Praveen Kumar 112.4% ahead of Elango R 77%)
+  assert.match(text, /Fastest Target-Achieving TMs \(1 achieved ≥100% daily target\): \*Praveen Kumar\* \(\*112\.4%\*/);
+  assert.match(text, /Fastest TMs on Monthly Target Pace \(MTD\): \*Praveen Kumar\* \(\*103\.5%\* MTD pace/);
+  assert.match(html, /Fastest Target-Achieving TMs \(Daily &amp; Monthly Pace Leaders\)/);
+  assert.ok(html.indexOf('Praveen Kumar') < html.indexOf('Elango R'));
+
+  // 3. Gemini AI Strategic Recommendations included in both text & HTML
+  assert.match(text, /AI STRATEGIC RECOMMENDATIONS \(Google Gemini \(gemini-2\.5-flash\)/);
+  assert.match(text, /Raise TM Praveen Kumar benchmark from 5,121 L to 5,754 L\/day/);
+  assert.match(html, /AI Strategic Recommendations \(Google Gemini: gemini-2\.5-flash • Proof-Verified\)/);
+  assert.match(html, /Executive Board Memo:/);
+  assert.match(html, /EV-TM-PRAVEEN_KUMAR, EV-METHOD-CAPTURE/);
+
+  // 4. Workbook includes AI Recommendations sheet and ranked TM Leaderboard
+  const wbBuf = await buildStationWorkbook(
+    {
+      all_stations: [
+        {
+          erp_code: 'AK017',
+          alds_name: 'Kolar',
+          state: 'KA',
+          tm: 'Praveen Kumar',
+          coordinator: 'Chandu',
+          sale_qty: 950,
+          collection: 73150,
+          closing_dip_in_ltr: 4200,
+          days_left: 4.4,
+          remark: '',
+        },
+      ],
+      tm_summary: tmSummary,
+      stockout_risk_stations: [],
+      top_declining_stations: [],
+    },
+    sampleAiReport,
+  );
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.read(Readable.from([wbBuf]));
+  const aiSheet = wb.getWorksheet('AI Recommendations');
+  const tmSheet = wb.getWorksheet('TM Leaderboard');
+  assert.ok(aiSheet);
+  assert.equal(aiSheet.rowCount, 2);
+  assert.equal(aiSheet.getRow(2).getCell(5).value, 'Raise TM Praveen Kumar benchmark from 5,121 L to 5,754 L/day');
+  assert.ok(tmSheet);
+  assert.equal(tmSheet.getRow(2).getCell(2).value, 'Praveen Kumar');
 });

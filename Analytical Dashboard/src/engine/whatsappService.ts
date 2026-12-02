@@ -3,7 +3,7 @@ import path from 'path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import whatsappWeb from 'whatsapp-web.js';
-import type { ExecutiveTelemetry, StationRecord } from '../types.js';
+import type { ExecutiveTelemetry, StationRecord, WhatsAppInboundResult } from '../types.js';
 import {
   WHATSAPP_API_TOKEN,
   WHATSAPP_API_URL,
@@ -12,6 +12,7 @@ import {
   WHATSAPP_ENABLED,
   WHATSAPP_RECIPIENT_NUMBERS,
 } from './config.js';
+import { handleInboundWhatsAppMessage } from './whatsappInbound.js';
 
 const { Client, LocalAuth } = whatsappWeb;
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../');
@@ -65,6 +66,143 @@ let keepAliveInterval: ReturnType<typeof setInterval> | null = null;
 let readyPollInterval: ReturnType<typeof setInterval> | null = null;
 let shutdownHooksRegistered = false;
 const protectedPages = new WeakSet<object>();
+
+export type WhatsAppInboundHandler = (input: {
+  fromPhone: string;
+  body: string;
+  now?: Date;
+}) => Promise<WhatsAppInboundResult>;
+
+let activeInboundHandler: WhatsAppInboundHandler = (input) =>
+  handleInboundWhatsAppMessage(input);
+
+export function setWhatsAppInboundHandler(handler?: WhatsAppInboundHandler | null): void {
+  activeInboundHandler = handler ?? ((input) => handleInboundWhatsAppMessage(input));
+}
+
+export function extractInboundSenderPhone(
+  fromRaw: string,
+  resolvedPn?: string | null,
+  contactNumber?: string | null,
+): string {
+  const trimmed = String(fromRaw || '').trim();
+  if (!trimmed) return '';
+  if (/@g\.us$/i.test(trimmed) || /^status@broadcast$/i.test(trimmed) || /@broadcast$/i.test(trimmed)) {
+    return '';
+  }
+  if (/@lid$/i.test(trimmed)) {
+    const pn = String(resolvedPn || '').trim();
+    if (pn && !/@(?:lid|g\.us|broadcast)$/i.test(pn)) {
+      return pn;
+    }
+    const number = String(contactNumber || '').trim();
+    if (number && !/@(?:lid|g\.us|broadcast)$/i.test(number)) {
+      return number;
+    }
+    return '';
+  }
+  return trimmed;
+}
+
+export interface WhatsAppInboundMessageLike {
+  from?: string;
+  body?: string;
+  fromMe?: boolean;
+  isStatus?: boolean;
+  broadcast?: boolean;
+  getContact?: () => Promise<{ number?: string; id?: { _serialized?: string } } | null | undefined>;
+}
+
+export interface WhatsAppInboundClientLike {
+  getContactLidAndPhone?: (userIds: string[]) => Promise<Array<{ lid?: string; pn?: string }>>;
+  sendMessage: (chatId: string, content: string, options?: Record<string, unknown>) => Promise<unknown>;
+}
+
+export async function processWhatsAppInboundEvent(
+  msg: WhatsAppInboundMessageLike | null | undefined,
+  client: WhatsAppInboundClientLike,
+  handler: WhatsAppInboundHandler = activeInboundHandler,
+): Promise<WhatsAppInboundResult | null> {
+  if (!msg || msg.fromMe || msg.isStatus || msg.broadcast) {
+    return null;
+  }
+
+  const fromRaw = String(msg.from || '').trim();
+  const body = String(msg.body || '').trim();
+  if (
+    !fromRaw ||
+    !body ||
+    /@g\.us$/i.test(fromRaw) ||
+    /^status@broadcast$/i.test(fromRaw) ||
+    /@broadcast$/i.test(fromRaw)
+  ) {
+    return null;
+  }
+
+  let resolvedPn: string | null = null;
+  let contactNumber: string | null = null;
+  if (/@lid$/i.test(fromRaw)) {
+    if (typeof client.getContactLidAndPhone === 'function') {
+      try {
+        const mappings = await client.getContactLidAndPhone([fromRaw]);
+        const match = Array.isArray(mappings)
+          ? mappings.find((m) => !m?.lid || m.lid === fromRaw) ?? mappings[0]
+          : undefined;
+        if (match?.pn) {
+          resolvedPn = String(match.pn);
+        }
+      } catch {
+        // Fall through to msg.getContact()
+      }
+    }
+    if (!resolvedPn && typeof msg.getContact === 'function') {
+      try {
+        const contact = await msg.getContact();
+        if (contact?.number) {
+          contactNumber = String(contact.number);
+        } else if (contact?.id?._serialized && !/@lid$/i.test(contact.id._serialized)) {
+          contactNumber = String(contact.id._serialized);
+        }
+      } catch {
+        // Ignore contact lookup failure
+      }
+    }
+  }
+
+  const senderPhone = extractInboundSenderPhone(fromRaw, resolvedPn, contactNumber);
+  if (!senderPhone) {
+    return null;
+  }
+
+  let result: WhatsAppInboundResult;
+  try {
+    result = await handler({ fromPhone: senderPhone, body, now: new Date() });
+  } catch (error) {
+    console.warn(
+      `[WHATSAPP INBOUND] Failed to process inbound message from ${maskPhoneNumber(senderPhone)}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return null;
+  }
+
+  if (result?.replySent) {
+    try {
+      await withTimeout(
+        client.sendMessage(fromRaw, result.replySent, {
+          sendSeen: false,
+          waitUntilMsgSent: true,
+        }),
+        35_000,
+        'WhatsApp inbound reply',
+      );
+    } catch (error) {
+      console.warn(
+        `[WHATSAPP INBOUND] Failed to send reply to ${maskPhoneNumber(senderPhone)}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  return result;
+}
 
 function clearKeepAliveTimers() {
   if (autoReconnectTimer) {
@@ -908,6 +1046,11 @@ function initializeWhatsAppClientAttempt(attempt: number, generation: number): P
     console.warn(`[WHATSAPP] WhatsApp Web disconnected (${reason}); will automatically reconnect using saved session...`);
     void destroyClientAndReleaseLocks(activeClient);
     scheduleAutoReconnect(reason, 6_000);
+  });
+
+  activeClient.on('message', (msg: WhatsAppInboundMessageLike) => {
+    if (generation !== currentInitGeneration || whatsappClient !== activeClient || !whatsappClientReady) return;
+    void processWhatsAppInboundEvent(msg, activeClient as unknown as WhatsAppInboundClientLike, activeInboundHandler);
   });
 
   let attemptTask: Promise<void>;

@@ -204,10 +204,27 @@ export function saveAiAdvisorRuntimeConfig(update: AiAdvisorRuntimeConfig): AiAd
   return getAiAdvisorConfigStatus();
 }
 
+const RETIRED_GEMINI_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-flash-latest',
+  'gemini-1.5-pro',
+  'gemini-1.5-pro-latest',
+  'gemini-pro',
+  'gemini-2.5-flash-lite',
+]);
+
+function normalizeGeminiModelName(rawModel?: string): string {
+  const cleaned = (rawModel || '').trim();
+  if (!cleaned || RETIRED_GEMINI_MODELS.has(cleaned.toLowerCase())) {
+    return 'gemini-2.5-flash';
+  }
+  return cleaned;
+}
+
 function resolveAdvisorSecrets() {
   const disk = readDiskAdvisorConfig();
   const geminiKey = (disk.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
-  const geminiModel = (disk.geminiModel || process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+  const geminiModel = normalizeGeminiModelName(disk.geminiModel || process.env.GEMINI_MODEL || 'gemini-2.5-flash');
   const prefRaw = (disk.providerPreference || process.env.AI_PROVIDER_PREFERENCE || 'gemini').trim().toLowerCase();
   const providerPreference: AiProviderChoice = prefRaw === 'deterministic' ? 'deterministic' : 'gemini';
   const autoGenerateOnLoad = disk.autoGenerateOnLoad !== undefined ? Boolean(disk.autoGenerateOnLoad) : true;
@@ -780,7 +797,7 @@ async function callGeminiApi(
       ];
 
   const models = [
-    ...new Set([preferredModel, 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'].filter(Boolean)),
+    ...new Set([normalizeGeminiModelName(preferredModel), 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean)),
   ];
   let lastErr = 'Gemini API request failed.';
 

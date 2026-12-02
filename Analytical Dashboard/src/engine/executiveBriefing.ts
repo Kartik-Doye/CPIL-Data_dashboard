@@ -6,7 +6,15 @@ import type {
   StockoutRiskStation,
   TMSummary,
 } from '../types.js';
+import type { PersonaRecommendation } from './recommendationEvidence.js';
 import { classifyZeroSaleReason } from './formatting.js';
+
+export interface ExecutiveBriefingRecommendationInput {
+  engine_used: 'gemini' | 'deterministic_evidence';
+  model_used: string;
+  executive_board_memo: string;
+  recommendations: PersonaRecommendation[];
+}
 
 export type ExecutiveBriefingTelemetry = Pick<
   ExecutiveTelemetry,
@@ -71,6 +79,7 @@ function formatNamedStations(stations: Array<{ name: string; owner: string }>, l
 
 export function buildExecutiveBriefingBody(
   telemetry: ExecutiveBriefingTelemetry,
+  recommendationReport?: ExecutiveBriefingRecommendationInput,
 ): ExecutiveBriefingBody {
   const dateLabel = formatDate(telemetry.date);
   const title = `🔥 *GO GAS EXECUTIVE MORNING BRIEFING — ${dateLabel}*`;
@@ -206,6 +215,59 @@ export function buildExecutiveBriefingBody(
     }
   }
 
+  // Fastest Target-Achieving TMs (Daily Target % + Monthly MTD Pace %)
+  const eligibleTms = (telemetry.tm_summary || []).filter(
+    (t) => t.tm && t.tm !== 'No TM' && (t.daily_target ?? 0) > 0,
+  );
+  const fastestDailyTms = [...eligibleTms].sort(
+    (a, b) =>
+      (b.efficiency_pct ?? 0) - (a.efficiency_pct ?? 0) ||
+      (b.target_variance_qty ?? b.total_sale_qty - (b.daily_target ?? 0)) -
+        (a.target_variance_qty ?? a.total_sale_qty - (a.daily_target ?? 0)),
+  );
+  const dailyAchieversCount = fastestDailyTms.filter((t) => (t.efficiency_pct ?? 0) >= 100).length;
+  const fastestMtdTms = [...eligibleTms]
+    .filter((t) => (t.mtd_achievement_pct ?? 0) > 0 || (t.projected_eom_achievement_pct ?? 0) > 0)
+    .sort(
+      (a, b) =>
+        (b.mtd_achievement_pct ?? 0) - (a.mtd_achievement_pct ?? 0) ||
+        (b.projected_eom_achievement_pct ?? 0) - (a.projected_eom_achievement_pct ?? 0),
+    );
+
+  const fastestTmLines: string[] = [];
+  if (fastestDailyTms.length > 0) {
+    const labelPrefix =
+      dailyAchieversCount > 0
+        ? `Fastest Target-Achieving TMs (${dailyAchieversCount} achieved ≥100% daily target)`
+        : 'Fastest Target-Achieving TMs (Top Daily Pace)';
+    fastestTmLines.push(
+      `▸ ${labelPrefix}: ${fastestDailyTms
+        .slice(0, 5)
+        .map((t) => {
+          const tgt = t.daily_target || 0;
+          const diff = t.target_variance_qty ?? Math.round(t.total_sale_qty - tgt);
+          const diffStr = `${diff >= 0 ? '+' : ''}${formatNumber(diff)} L`;
+          const stnsMet =
+            t.stations_met_target !== undefined ? `, ${t.stations_met_target}/${t.stations} stns met tgt` : '';
+          return `*${t.tm}* (*${t.efficiency_pct}%* — ${formatNumber(t.total_sale_qty)} / ${formatNumber(tgt)} L, ${diffStr}${stnsMet})`;
+        })
+        .join(', ')}.`,
+    );
+  }
+  if (fastestMtdTms.length > 0) {
+    fastestTmLines.push(
+      `▸ Fastest TMs on Monthly Target Pace (MTD): ${fastestMtdTms
+        .slice(0, 5)
+        .map((t) => {
+          const mtdPace = t.mtd_achievement_pct ?? 0;
+          const monthDone = t.monthly_target_achieved_pct ?? 0;
+          const eomProj = t.projected_eom_achievement_pct ?? mtdPace;
+          return `*${t.tm}* (*${mtdPace}%* MTD pace | *${monthDone}%* month tgt done | EOM proj *${eomProj}%*)`;
+        })
+        .join(', ')}.`,
+    );
+  }
+
   // TMs & Stations below daily target & 3-month declining trend
   const tmsBelowTarget = (telemetry.tm_summary || [])
     .filter((t) => (t.daily_target ?? 0) > 0 && t.total_sale_qty < (t.daily_target ?? 0))
@@ -258,12 +320,39 @@ export function buildExecutiveBriefingBody(
     );
   }
 
+  const aiRecLines: string[] = [];
+  if (recommendationReport && recommendationReport.recommendations.length > 0) {
+    const personaLabels: Record<string, string> = {
+      cmd: 'CMD / Board',
+      sales: 'Sales Head',
+      logistics: 'Logistics Hub',
+      analyst: 'Data Analyst',
+    };
+    const engineTag =
+      recommendationReport.engine_used === 'gemini'
+        ? `Google Gemini (${recommendationReport.model_used}) • Proof-Verified`
+        : `Verified Evidence Engine`;
+    aiRecLines.push('');
+    aiRecLines.push(`🟣 *AI STRATEGIC RECOMMENDATIONS (${engineTag})*`);
+    if (recommendationReport.executive_board_memo) {
+      aiRecLines.push(`▸ Executive Board Memo: ${recommendationReport.executive_board_memo}`);
+    }
+    for (const rec of recommendationReport.recommendations.slice(0, 6)) {
+      const pLabel = personaLabels[rec.persona] || rec.persona.toUpperCase();
+      const evTag = rec.evidence_ids?.length ? ` [${rec.evidence_ids.join(', ')}]` : '';
+      aiRecLines.push(
+        `▸ [${pLabel} • ${rec.priority}] *${rec.decision_title}*: ${rec.action_plan} | Proof: ${rec.proof_summary}${evTag} | Impact: ${rec.what_happens_if_done.narrative} (Owner: *${rec.owner}*)`,
+      );
+    }
+  }
+
   const lines = [
     title,
     '',
     '🟢 *PERFORMANCE*',
-    `• Network sales: *${formatLitres(telemetry.total_sale_qty)}* | Collection: *₹${formatNumber(telemetry.total_collection)}*`,
+    `• Total Sales: *${formatLitres(telemetry.total_sale_qty)}* | Collection: *₹${formatNumber(telemetry.total_collection)}*`,
     `• Realization: *₹${telemetry.effective_rsp.toFixed(2)}/L* | vs 7-day average: *${salesChange}* | Reporting: *${telemetry.stations_with_sale}/${telemetry.stations_total}* | Top-10 share: *${topTenShare}*`,
+    ...fastestTmLines,
     ...paymentLines,
     '',
     '🟠 *EXCEPTIONS*',
@@ -279,6 +368,7 @@ export function buildExecutiveBriefingBody(
     `🔵 *NEXT-DAY FORECAST — ${nextForecastDate}*`,
     forecastLine,
     `• ${mapeSummary.replace(/MAPE (\d+(?:\.\d+)?%)/, 'MAPE *$1*')} Planning input, *not a commitment*; excludes live price and station-availability changes.`,
+    ...aiRecLines,
   ];
 
   return { title, dateLabel, text: lines.join('\n') };
