@@ -238,3 +238,27 @@ test('marks dry_out_countdown insufficient when burn and stockout telemetry are 
   assert.equal(stories[4].hasSufficientData, false);
   assert.ok(stories[4].insufficientDataReason);
 });
+
+test('marks cash_red_flag as insufficient data when collections exist without payment splits', () => {
+  const stations = [
+    makeStation({
+      erp_code: 'KA10',
+      alds_name: 'Hubli Unsplit',
+      state: 'KA',
+      net_total_collection: 100000,
+      collection: 100000,
+      paytm: 0,
+      net_cash_collection: 0,
+    }),
+  ];
+  const unitEconomics = computeNetContributionAndCashRisk(stations);
+  const telemetry = makeBaseTelemetry(stations);
+  const stories = buildMorningStories(telemetry, unitEconomics);
+  const cashCard = stories.find((s) => s.category === 'cash_red_flag');
+
+  assert.ok(cashCard);
+  assert.equal(cashCard.hasSufficientData, false);
+  assert.equal(cashCard.severity, 'info');
+  assert.equal(cashCard.metricValue, 'Insufficient Data');
+  assert.ok(cashCard.insufficientDataReason);
+});

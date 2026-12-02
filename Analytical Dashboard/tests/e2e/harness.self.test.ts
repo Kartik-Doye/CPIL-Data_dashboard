@@ -26,7 +26,7 @@ import {
   buildDailySalesWorkbookBuffer,
   buildTmTargetDailyWorkbookBuffer,
 } from './harness/workbookBuilders.js';
-import { loadTargetModule } from './harness/targetLoader.js';
+import { loadTargetModule, resolveRepoFile } from './harness/targetLoader.js';
 import { buildExecutiveTelemetryFixture } from './harness/telemetryFixtures.js';
 
 import { readSpreadsheetRows } from '../../src/engine/excel.js';
@@ -312,11 +312,15 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
     assert.ok(countMessageWords(waTm) <= 100);
   });
 
-  it('targetLoader: fails loudly with AssertionError on unimplemented M2-M4 target modules', async () => {
+  it('targetLoader: fails loudly with AssertionError on unimplemented M1-M4 target modules', async () => {
+    assert.throws(
+      () => resolveRepoFile('Analytical Dashboard/src/engine/__nonexistent_m4_probe__.ts'),
+      (err: any) => err instanceof assert.AssertionError,
+    );
     const repoRoot = getRepoRoot();
-    if (!fs.existsSync(path.join(repoRoot, 'Analytical Dashboard/src/engine/actionLedger.ts'))) {
+    if (!fs.existsSync(path.join(repoRoot, 'Analytical Dashboard/src/engine/tmGamification.ts'))) {
       await assert.rejects(
-        () => loadTargetModule('actionLedger'),
+        () => loadTargetModule('tmGamification'),
         (err: any) => err instanceof assert.AssertionError,
       );
     }

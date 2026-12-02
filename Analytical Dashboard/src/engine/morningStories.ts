@@ -315,7 +315,12 @@ function buildCashRedFlagCard(
   unitEconomics?: Partial<UnitEconomicsResult> | null,
 ): MorningStoryCard {
   const cashRisk = unitEconomics?.cashRisk ?? telemetry.cash_risk;
-  if (!cashRisk || (cashRisk.totalCollectionRs <= 0 && cashRisk.flaggedStations.length === 0)) {
+  if (
+    !cashRisk ||
+    (cashRisk.totalDigitalRs <= 0 &&
+      cashRisk.totalCashExposureRs <= 0 &&
+      cashRisk.flaggedStations.length === 0)
+  ) {
     return {
       id: 'story-cash_red_flag',
       category: 'cash_red_flag',
@@ -328,7 +333,7 @@ function buildCashRedFlagCard(
       severity: 'info',
       hasSufficientData: false,
       insufficientDataReason:
-        'Collection and payment-split telemetry unavailable for cash-risk detection.',
+        'Collection and payment-split telemetry (Paytm and net cash collection) are unavailable for cash-risk detection.',
     };
   }
 

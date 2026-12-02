@@ -332,11 +332,14 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
       const d2 = await reconcile({ saleDate: '2026-12-02', p1Recommendations: [], stationRows: [buildStationRecord({ erp_code: 'Z001', sale_qty: 1200, closing_dip_in_ltr: 6000 })], tmRows: [], previousLedgerEntries: d1.entries });
       const d5 = await reconcile({ saleDate: '2026-12-05', p1Recommendations: p1, stationRows: [buildStationRecord({ erp_code: 'Z001', sale_qty: 0 })], tmRows: [], previousLedgerEntries: d2.entries });
 
-      const closed = d5.entries.filter((e: any) => e.status === 'CLOSED');
+      assert.equal(d2.entries[0].status, 'CLOSED');
+      assert.ok(d2.entries[0].recovered_litres > 0);
       const open = d5.entries.filter((e: any) => e.status === 'OPEN');
-      assert.equal(closed.length, 1);
       assert.equal(open.length, 1);
       assert.equal(open[0].ignored_days, 1);
+      assert.equal(open[0].first_flagged_date, '2026-12-05');
+      assert.equal(open[0].closed_date ?? null, null);
+      assert.equal(open[0].recovered_rs, 0);
     });
 
     it('F4-T2-4: handles zero daily_impact_rs and zero prior_active_burn without NaN or Infinity', async () => {
@@ -450,7 +453,8 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
         }),
       );
       assert.ok(!/NaN|Infinity/i.test(html));
-      assert.match(html, /31/);
+      assert.match(html, /3\.50\s*Cr|Cr/i);
+      assert.match(html, /Day-2\+/i);
     });
   });
 

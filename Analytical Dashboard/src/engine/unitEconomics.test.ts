@@ -196,6 +196,11 @@ test('detects digital-to-cash shifts, cash-heavy exposure, and collection mismat
     cashRisk.flaggedStations.some((s) => s.erp_code === 'SMALL_NOISE'),
     false,
   );
+  const partialPriorFlag = cashRisk.missing_data_flags.find(
+    (f) => f.field === 'prior_7d_digital_pct',
+  );
+  assert.ok(partialPriorFlag);
+  assert.match(partialPriorFlag.reason, /1\/3 stations lack prior 7-day payment mix history/);
 });
 
 test('never fabricates missing payment splits or missing prior-7d payment history', () => {

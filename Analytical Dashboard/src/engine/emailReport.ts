@@ -8,10 +8,12 @@ import type {
   ForecastPoint,
   ForecastResult,
   StateSummary,
+  StationFieldNote,
   StationMonthlySales,
   StationRecord,
   StockoutRiskStation,
   TMSummary,
+  TmGamificationData,
 } from '../types.js';
 import {
   buildExecutiveBriefingBody,
@@ -21,6 +23,10 @@ import { classifyZeroSaleReason } from './formatting.js';
 import { getStatePeriodView, getTMPeriodView } from './analyticsViews.js';
 import { recommendTanker } from './tanker.js';
 import { generateExecutiveRecommendations } from './recommendationAdvisor.js';
+import {
+  formatStationFieldNotesSection,
+  loadStationFieldNotesForEmail,
+} from './whatsappInbound.js';
 
 type ExecutiveEmailTelemetry = Omit<
   Pick<
@@ -50,6 +56,9 @@ type ExecutiveEmailTelemetry = Omit<
   states_summary?: StateSummary[];
   tm_summary?: TMSummary[];
   all_stations?: StationRecord[];
+  previous_date?: string | null;
+  tm_gamification?: TmGamificationData;
+  recent_field_notes?: StationFieldNote[];
 };
 
 const number = (value: number) => value.toLocaleString('en-IN', {
@@ -683,10 +692,71 @@ export function buildExecutiveEmail(
       `
       : '';
 
+  const fieldNotesSection =
+    telemetry.recent_field_notes && telemetry.recent_field_notes.length > 0
+      ? formatStationFieldNotesSection(telemetry.recent_field_notes, { dateLabel: reportDate })
+      : null;
+
+  const tmGamificationHtml =
+    telemetry.tm_gamification && telemetry.tm_gamification.entries.length > 0
+      ? `
+      <h2 style="margin:24px 0 8px;font-size:13px;color:#7c2d12;text-transform:uppercase;letter-spacing:0.5px">🏅 ${escapeHtml(telemetry.tm_gamification.trophyPeriodLabel)} &amp; Live TM Gamification</h2>
+      ${
+        telemetry.tm_gamification.trophies.length > 0
+          ? `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+              ${telemetry.tm_gamification.trophies
+                .map(
+                  (trophy) => `
+                  <div style="flex:1 1 180px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;padding:8px 10px;font-size:11.5px">
+                    <div style="font-weight:bold;color:#92400e">🏆 ${escapeHtml(trophy.award)}</div>
+                    <div style="font-weight:bold;color:#0f172a;margin-top:2px">${escapeHtml(trophy.tm)}${trophy.state ? ` (${escapeHtml(trophy.state)})` : ''}</div>
+                    <div style="color:#475569;font-size:11px;margin-top:2px">${escapeHtml(trophy.metricLabel)}: <strong>${escapeHtml(trophy.metricValue)}</strong></div>
+                  </div>`,
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+      <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-bottom:18px">
+        <thead>
+          <tr style="background:#7c2d12;color:#ffffff;text-align:left">
+            <th style="padding:7px;border:1px solid #fed7aa">Rank</th>
+            <th style="padding:7px;border:1px solid #fed7aa">Movement</th>
+            <th style="padding:7px;border:1px solid #fed7aa">TM (State)</th>
+            <th style="padding:7px;border:1px solid #fed7aa">Streak</th>
+            <th style="padding:7px;border:1px solid #fed7aa">Next Rank Nudge</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${telemetry.tm_gamification.entries
+            .slice(0, 10)
+            .map((entry) => {
+              const deltaColor =
+                (entry.rankDelta ?? 0) > 0
+                  ? '#047857'
+                  : (entry.rankDelta ?? 0) < 0
+                    ? '#b91c1c'
+                    : '#475569';
+              return `
+                <tr>
+                  <td style="padding:6px 7px;border:1px solid #e2e8f0;font-weight:bold">#${entry.rank}</td>
+                  <td style="padding:6px 7px;border:1px solid #e2e8f0;font-weight:bold;color:${deltaColor}">${escapeHtml(entry.rankDeltaLabel)}</td>
+                  <td style="padding:6px 7px;border:1px solid #e2e8f0;font-weight:bold">${escapeHtml(entry.tm)} <span style="font-weight:normal;color:#64748b">(${escapeHtml(entry.primaryState)})</span></td>
+                  <td style="padding:6px 7px;border:1px solid #e2e8f0">${escapeHtml(entry.streakLabel)}</td>
+                  <td style="padding:6px 7px;border:1px solid #e2e8f0;color:#334155">${escapeHtml(entry.nextRankGapLabel || 'Leader (#1)')}</td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    `
+      : '';
+
   return {
     subject: `GO Gas Daily Operations Brief | ${reportDate}`,
-    text: `${fullTextBriefing.text}\n\nThanks,\n`,
-    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlParts.join('')}${aiRecommendationsHtml}${fastestTmHtml}${stateTableHtml}${tmTableHtml}<p style="margin:24px 0 8px">Thanks,</p><p style="margin:0"><img src="cid:kartik-signature" alt="Kartik Doye email signature" width="416" style="display:block;width:416px;max-width:100%;height:auto"></p></div>`,
+    text: `${fullTextBriefing.text}${fieldNotesSection && fieldNotesSection.count > 0 ? `\n\n${fieldNotesSection.text}` : ''}\n\nThanks,\n`,
+    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlParts.join('')}${aiRecommendationsHtml}${tmGamificationHtml}${fastestTmHtml}${stateTableHtml}${tmTableHtml}${fieldNotesSection ? fieldNotesSection.html : ''}<p style="margin:24px 0 8px">Thanks,</p><p style="margin:0"><img src="cid:kartik-signature" alt="Kartik Doye email signature" width="416" style="display:block;width:416px;max-width:100%;height:auto"></p></div>`,
   };
 }
 
@@ -810,11 +880,23 @@ export function readEmailConfig() {
 
 export async function sendExecutiveBriefing(telemetry: ExecutiveTelemetry) {
   const { sender, recipients, cc, password } = readEmailConfig();
-  const recommendationReport = await generateExecutiveRecommendations(telemetry).catch((err) => {
-    console.warn(`[EMAIL] AI recommendation fallback during briefing dispatch: ${err instanceof Error ? err.message : String(err)}`);
-    return undefined;
-  });
-  const email = buildExecutiveEmail(telemetry, recommendationReport);
+  const [recommendationReport, fetchedFieldNotes] = await Promise.all([
+    generateExecutiveRecommendations(telemetry).catch((err) => {
+      console.warn(`[EMAIL] AI recommendation fallback during briefing dispatch: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }),
+    telemetry.recent_field_notes
+      ? Promise.resolve(telemetry.recent_field_notes)
+      : loadStationFieldNotesForEmail([
+          telemetry.date,
+          ...(telemetry.previous_date ? [telemetry.previous_date] : []),
+        ]).catch(() => []),
+  ]);
+  const enrichedTelemetry: ExecutiveTelemetry = {
+    ...telemetry,
+    recent_field_notes: fetchedFieldNotes,
+  };
+  const email = buildExecutiveEmail(enrichedTelemetry, recommendationReport);
   const transporter = nodemailer.createTransport({
     service: 'gmail',
     auth: { user: sender, pass: password },
@@ -905,6 +987,17 @@ export async function sendWeeklyExecutiveDigest(
       `
       : '';
 
+  const weeklyTrophyHtml =
+    telemetry.tm_gamification && telemetry.tm_gamification.trophies.length > 0
+      ? `<tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600;color:#92400e">🏆 ${escapeHtml(telemetry.tm_gamification.trophyPeriodLabel)}</td><td style="padding:8px;border:1px solid #e2e8f0;color:#78350f">${telemetry.tm_gamification.trophies
+          .map((tr) => `<strong>${escapeHtml(tr.award)}:</strong> ${escapeHtml(tr.tm)} (${escapeHtml(tr.metricValue)})`)
+          .join(' • ')}</td></tr>`
+      : '';
+  const weeklyTrophyText =
+    telemetry.tm_gamification && telemetry.tm_gamification.trophies.length > 0
+      ? ` Trophies: ${telemetry.tm_gamification.trophies.map((tr) => tr.summaryLine).join(' | ')}.`
+      : '';
+
   const html = `
     <div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;color:#0f172a">
       <div style="background:#0f172a;color:#ffffff;padding:18px 22px;border-radius:10px 10px 0 0">
@@ -917,6 +1010,7 @@ export async function sendWeeklyExecutiveDigest(
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">7-Day Net Collections</td><td style="padding:8px;border:1px solid #e2e8f0">₹${number(weeklyHtmlSummary.this_7d_collection)} (${escapeHtml(wowColl)} • Digital ${weeklyHtmlSummary.this_7d_digital_pct}%)</td></tr>
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">MTD Target Pace &amp; EOM Landing</td><td style="padding:8px;border:1px solid #e2e8f0">${weeklyHtmlSummary.mtd_achieved_pct}% Achieved • EOM Projected: ${weeklyHtmlSummary.projected_eom_pct}%</td></tr>
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600;color:#065f46">Fastest Target-Achieving TMs</td><td style="padding:8px;border:1px solid #e2e8f0;color:#065f46;font-weight:600">${fastestTmSummaryStr}</td></tr>
+          ${weeklyTrophyHtml}
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">Next 7-Day Demand Forecast</td><td style="padding:8px;border:1px solid #e2e8f0">${number(weeklyHtmlSummary.next_7d_forecast_litres)} L</td></tr>
           <tr><td style="padding:8px;border:1px solid #e2e8f0;font-weight:600">Chronic Zero-Sale Stations (&ge;3 Days)</td><td style="padding:8px;border:1px solid #e2e8f0;color:#b91c1c;font-weight:600">${weeklyHtmlSummary.chronic_zero_count_3d_plus} Stations (~₹${number(weeklyHtmlSummary.chronic_lost_revenue_rs)} est. lost revenue)</td></tr>
         </table>
@@ -946,7 +1040,7 @@ export async function sendWeeklyExecutiveDigest(
     to: recipients,
     ...(cc.length > 0 ? { cc } : {}),
     subject: `GO Gas Weekly Executive Board Digest — ${weeklyHtmlSummary.this_week_range}`,
-    text: `GO Gas Weekly Digest (${weeklyHtmlSummary.this_week_range}): 7d Total Sales ${number(weeklyHtmlSummary.this_7d_litres)} L (${wowVol}), 7d Collections ₹${number(weeklyHtmlSummary.this_7d_collection)}, MTD ${weeklyHtmlSummary.mtd_achieved_pct}% (EOM Proj ${weeklyHtmlSummary.projected_eom_pct}%).`,
+    text: `GO Gas Weekly Digest (${weeklyHtmlSummary.this_week_range}): 7d Total Sales ${number(weeklyHtmlSummary.this_7d_litres)} L (${wowVol}), 7d Collections ₹${number(weeklyHtmlSummary.this_7d_collection)}, MTD ${weeklyHtmlSummary.mtd_achieved_pct}% (EOM Proj ${weeklyHtmlSummary.projected_eom_pct}%).${weeklyTrophyText}`,
     html,
     attachments,
   });

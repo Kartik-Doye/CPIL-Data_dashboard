@@ -5,6 +5,15 @@ import crypto from 'crypto';
 import { readSpreadsheetRows, SpreadsheetRow } from './excel.js';
 import { estimateSchemeDiscount } from '../../../Manual Work/schemeDiscount.js';
 import { query, isLoaderConfigured, withLoaderTransaction } from './db.js';
+import type { IngestionVerdict } from '../types.js';
+import { buildIngestionVerdict, type PriorSaleRowForVerdict } from './ingestionVerdict.js';
+
+export interface SalesIngestVerdictContext {
+  priorRows?: PriorSaleRowForVerdict[];
+  mtdByErp?: Record<string, number>;
+  tmTargets?: Record<string, number>;
+  startedAtMs?: number;
+}
 
 export interface ParsedSaleRow {
   sourceRow: number;
@@ -85,9 +94,9 @@ function parseDateCell(val: unknown): string | null {
 }
 
 function findCell(record: Record<string, unknown>, aliases: string[]): [string, unknown] | undefined {
-  const wanted = new Set(aliases.map((name) => name.trim().toLowerCase().replace(/[\s_]+/g, '')));
+  const wanted = new Set(aliases.map((name) => name.trim().toLowerCase().replace(/[\s_.]+/g, '')));
   return Object.entries(record).find(([header]) =>
-    wanted.has(header.trim().toLowerCase().replace(/[\s_]+/g, '')),
+    wanted.has(header.trim().toLowerCase().replace(/[\s_.]+/g, '')),
   );
 }
 
@@ -176,7 +185,12 @@ export function validateSpreadsheetSalesRows(rawRows: SpreadsheetRow[]): {
         ? Number((netTotalCollection / saleQty).toFixed(2))
         : (newRate || erpRate || 0);
     const collectionCheck = readNumber(r, ['COLLECTION CHECK', 'Collection Check'], rowNumber, 'Collection Check');
-    const schemeAsPerHo = readNumber(r, ['SCHEME AS PER HO', 'Scheme As Per HO'], rowNumber, 'Scheme As Per HO');
+    const schemeAsPerHo = readNumber(
+      r,
+      ['SCHEME AS PER HO', 'Scheme As Per HO', 'Scheme as per H.O', 'SCHEME AS PER H.O'],
+      rowNumber,
+      'Scheme As Per HO',
+    );
     const freeSalePctCell = findCell(r, ['FREE SALE PCT', 'Free Sale %', 'FREE SALE %']);
     const freeSalePct = freeSalePctCell && freeSalePctCell[1] !== ''
       ? readNumber(r, ['FREE SALE PCT', 'Free Sale %', 'FREE SALE %'], rowNumber, 'Free Sale %')
@@ -312,6 +326,7 @@ export async function ingestSalesWorkbookBuffer(
   buffer: Buffer,
   fileName: string,
   replaceExisting = false,
+  verdictContext?: SalesIngestVerdictContext,
 ): Promise<{
   success: boolean;
   fileName: string;
@@ -320,7 +335,10 @@ export async function ingestSalesWorkbookBuffer(
   replacedRows: number;
   totalSaleQty: number;
   totalCollection: number;
+  rows: ParsedSaleRow[];
+  verdict: IngestionVerdict;
 }> {
+  const startedAtMs = verdictContext?.startedAtMs ?? Date.now();
   if (!isLoaderConfigured()) {
     throw new Error('Database loader credentials (BOT_LOADER_PASSWORD) are not configured in .env.');
   }
@@ -382,14 +400,28 @@ export async function ingestSalesWorkbookBuffer(
       totalCollection += row.net_total_collection || row.collection;
     }
 
+    const roundedTotalQty = Number(totalSaleQty.toFixed(2));
+    const verdict = buildIngestionVerdict({
+      saleDate,
+      insertedRows: rows.length,
+      totalSaleQty: roundedTotalQty,
+      currentRows: rows,
+      priorRows: verdictContext?.priorRows,
+      mtdByErp: verdictContext?.mtdByErp,
+      tmTargets: verdictContext?.tmTargets,
+      startedAtMs,
+    });
+
     return {
       success: true,
       fileName,
       saleDate,
       insertedRows: rows.length,
       replacedRows: existingCount,
-      totalSaleQty: Number(totalSaleQty.toFixed(2)),
+      totalSaleQty: roundedTotalQty,
       totalCollection: Number(totalCollection.toFixed(2)),
+      rows,
+      verdict,
     };
   });
 }

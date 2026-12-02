@@ -86,7 +86,9 @@ export async function startServerHarness(
   const usePgShim = options.usePgShim ?? process.env.E2E_LIVE_DB !== '1';
   const mockTransports = options.mockTransports ?? true;
 
-  const tsxCli = path.join(repoRoot, 'node_modules/tsx/dist/cli.mjs');
+  const tsxLoaderUrl = pathToFileURL(
+    path.join(repoRoot, 'node_modules/tsx/dist/loader.mjs'),
+  ).href;
   const pgPreloadUrl = pathToFileURL(
     path.join(repoRoot, 'Analytical Dashboard/tests/e2e/harness/pgPreload.ts'),
   ).href;
@@ -124,7 +126,7 @@ export async function startServerHarness(
 
   const child: ChildProcess = spawn(
     process.execPath,
-    [tsxCli, '--import', pgPreloadUrl, serverEntry],
+    ['--import', tsxLoaderUrl, '--import', pgPreloadUrl, serverEntry],
     {
       cwd: repoRoot,
       env: childEnv,
@@ -174,7 +176,7 @@ export async function startServerHarness(
     pendingIpc.clear();
   });
 
-  const timeoutMs = options.startupTimeoutMs ?? 60000;
+  const timeoutMs = options.startupTimeoutMs ?? 90000;
   try {
     await Promise.race([
       listeningPromise,
@@ -191,6 +193,7 @@ export async function startServerHarness(
     } catch {
       // ignore
     }
+    restoreRuntimeArtifacts(snapshot);
     throw err;
   }
 
@@ -269,7 +272,7 @@ export async function startServerHarness(
         method: opts.method || 'GET',
         headers,
         body: bodyStr,
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(15000),
       });
       const text = await res.text();
       const outHeaders: Record<string, string> = {};

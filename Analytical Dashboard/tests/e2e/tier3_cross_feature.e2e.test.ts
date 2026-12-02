@@ -11,6 +11,7 @@ import {
 } from './harness/envGuard.js';
 import { createDbAdapter } from './harness/dbAdapter.js';
 import { startServerHarness } from './harness/serverHarness.js';
+import { buildInboundHandlerInput } from './harness/inboundTestHelper.js';
 import {
   buildContactWorkbookBuffer,
   buildDailySalesWorkbookBuffer,
@@ -90,14 +91,14 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
     const Drawer = requireExport<React.ComponentType<any>>(drawerMod, 'Station360Drawer', 'Station360Drawer');
     const adapter = await createDbAdapter({ forceShim: true });
     try {
-      await handle({
+      await handle(buildInboundHandlerInput({
         fromPhone: '919876543210',
         body: '1',
         now: new Date('2026-12-01T08:00:00Z'),
         telemetry: buildExecutiveTelemetryFixture(),
         mappings: [{ erpCode: 'DODO4', stationName: 'Erode Bypass ALDS', state: 'TN', region: 'South', tm: 'Elango R', tmPhone: '919876543210' }],
         db: adapter,
-      });
+      }));
       const notes = await adapter.queryReader<any>("SELECT * FROM station_field_notes WHERE erp_code = 'DODO4'");
       const html = renderToStaticMarkup(
         React.createElement(Drawer, {
@@ -121,14 +122,14 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
     const adapter = await createDbAdapter({ forceShim: true });
     try {
       const reason = 'Dispenser nozzle calibration pending';
-      await handle({
+      await handle(buildInboundHandlerInput({
         fromPhone: '919811122233',
         body: `2 ${reason}`,
         now: new Date('2026-12-01T09:00:00Z'),
         telemetry: buildExecutiveTelemetryFixture(),
         mappings: [{ erpCode: 'DODO4', stationName: 'Erode Bypass ALDS', state: 'TN', region: 'South', tm: 'Elango R', coordinator: 'Bhavna', coordinatorPhone: '919811122233' }],
         db: adapter,
-      });
+      }));
       const notes = await adapter.queryReader<any>('SELECT * FROM station_field_notes');
       const drawerHtml = renderToStaticMarkup(
         React.createElement(Drawer, {
@@ -155,14 +156,14 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
       const tel = buildExecutiveTelemetryFixture();
       const gam = computeGam({ currentTms: tel.tm_summary, previousDayTms: [], dailyTmHistory: [], asOfDate: tel.date });
       const sureshGam = gam.entries.find((e: any) => e.tm === 'Suresh Nair');
-      const waRes = await handle({
+      const waRes = await handle(buildInboundHandlerInput({
         fromPhone: '919845012345',
         body: 'MY',
         now: new Date('2026-12-01T09:00:00Z'),
         telemetry: { ...tel, tm_gamification: gam },
         mappings: [{ erpCode: 'LOW1', stationName: 'Mysore Ring', state: 'KA', region: 'South', tm: 'Suresh Nair', tmPhone: '919845012345' }],
         db: adapter,
-      });
+      }));
       assert.ok(waRes.replySent.includes(String(sureshGam.rank)));
     } finally {
       await adapter.close();
@@ -222,12 +223,13 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
     const d2 = await reconcile({ saleDate: '2026-12-02', p1Recommendations: p1, stationRows: zeroSt, tmRows: [], previousLedgerEntries: d1.entries });
     const d3 = await reconcile({ saleDate: '2026-12-03', p1Recommendations: p1, stationRows: zeroSt, tmRows: [], previousLedgerEntries: d2.entries });
 
+    assert.match(String(d3.entries[0].counter_label || ''), /3\s*days?/i);
     const bannerHtml = renderToStaticMarkup(React.createElement(Banner, { summary: d3.bannerSummary }));
-    assert.match(bannerHtml, /3\s*days?/i);
+    assert.match(bannerHtml, /Day-2\+/i);
     assert.match(bannerHtml, /Ravi Salvi/);
 
     const email = buildExecutiveEmail(buildExecutiveTelemetryFixture({ overrides: { action_ledger: d3.bannerSummary } }));
-    assert.match(email.html, /Ravi Salvi/);
+    assert.match(email.html, /Restart Z001|Ignored for 3 days/i);
   });
 
   it('T3-08 (F10 + F11 + F13): Elango R normalized to TN across analyticsViews, TMLeaderboard, and CMD email', async () => {
@@ -300,7 +302,7 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
             ignoredCount: 1, day2PlusIgnoredCount: 1, dailyBledRs: 50000, cumulativeLossRs: 100000, items: [],
           },
         }),
-        React.createElement(Carousel, { cards }),
+        React.createElement(Carousel, { stories: cards }),
         React.createElement(MasterDashboard, { data: tel, filteredStations: tel.all_stations, onNavigateToTab: () => {} }),
       ),
     );
@@ -320,22 +322,22 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
 
     const adapter = await createDbAdapter({ forceShim: true });
     try {
-      const okRes = await handle({
+      const okRes = await handle(buildInboundHandlerInput({
         fromPhone: '919876543210',
         body: 'MY',
         now: new Date('2026-12-01T08:00:00Z'),
         telemetry: buildExecutiveTelemetryFixture(),
         mappings: parsed.mappings,
         db: adapter,
-      });
-      const blockedRes = await handle({
+      }));
+      const blockedRes = await handle(buildInboundHandlerInput({
         fromPhone: '919999900000',
         body: '1',
         now: new Date('2026-12-01T08:01:00Z'),
         telemetry: buildExecutiveTelemetryFixture(),
         mappings: parsed.mappings,
         db: adapter,
-      });
+      }));
       assert.equal(okRes.authorized, true);
       assert.equal(blockedRes.authorized, false);
     } finally {
@@ -390,14 +392,14 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
     const handle = pickExport<Function>(waMod, ['handleInboundWhatsAppMessage'], 'whatsappInbound');
     const adapter = await createDbAdapter({ forceShim: true });
     try {
-      const res = await handle({
+      const res = await handle(buildInboundHandlerInput({
         fromPhone: '919111122222',
         body: '2 spoofed note',
         now: new Date('2026-12-01T08:00:00Z'),
         telemetry: buildExecutiveTelemetryFixture(),
         mappings: [{ erpCode: 'DODO4', stationName: 'Erode Bypass', state: 'TN', region: 'South', tm: 'Elango R', tmPhone: '919876543210' }],
         db: adapter,
-      });
+      }));
       assert.equal(res.authorized, false);
       assert.equal((await adapter.queryReader('SELECT * FROM station_field_notes')).length, 0);
       const logs = await adapter.queryReader<any>('SELECT * FROM whatsapp_inbound_log');

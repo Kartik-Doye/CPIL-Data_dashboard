@@ -1,4 +1,10 @@
-import type { ExecutiveTelemetry, StationRecord, TMSummary } from '../types.js';
+import type {
+  ExecutiveTelemetry,
+  StationRecord,
+  TMSummary,
+  TmGamificationData,
+  TmGamificationEntry,
+} from '../types.js';
 import { classifyZeroSaleReason } from './formatting.js';
 
 type WhatsAppSalesTelemetry = Pick<
@@ -17,6 +23,7 @@ type WhatsAppSalesTelemetry = Pick<
   collection_gap_per_l?: number;
   states_summary?: ExecutiveTelemetry['states_summary'];
   tm_summary?: TMSummary[];
+  tm_gamification?: TmGamificationData;
   all_stations?: StationRecord[];
   tm_target_meta?: ExecutiveTelemetry['tm_target_meta'];
   data_freshness?: ExecutiveTelemetry['data_freshness'];
@@ -164,6 +171,25 @@ export function buildExecutiveWhatsAppMessage(telemetry: WhatsAppSalesTelemetry)
     ? `⚠️ *Data Freshness Notice:* Showing *${dateLabel}* (${telemetry.data_freshness.lag_days}d behind today — upload ${shortDateFormat(telemetry.data_freshness.expected_operating_date)} sales).`
     : null;
 
+  let tmPulseLine: string | null = null;
+  if (telemetry.tm_gamification && telemetry.tm_gamification.entries.length > 0) {
+    const leader = telemetry.tm_gamification.entries[0];
+    const climber = [...telemetry.tm_gamification.entries]
+      .filter((e) => (e.rankDelta ?? 0) > 0)
+      .sort((a, b) => (b.rankDelta ?? 0) - (a.rankDelta ?? 0))[0];
+    const tmOfWeek = telemetry.tm_gamification.trophies.find((t) => t.award === 'TM of the Week');
+    const parts = [
+      `#1 ${leader.tm} (${leader.primaryState}, ${leader.rankDeltaLabel}${leader.streakDays > 0 ? `, ${leader.streakLabel}` : ''})`,
+    ];
+    if (climber && climber.tm !== leader.tm) {
+      parts.push(`Climber: ${climber.tm} (${climber.rankDeltaLabel})`);
+    }
+    if (tmOfWeek) {
+      parts.push(`Trophy: ${tmOfWeek.tm}`);
+    }
+    tmPulseLine = `🏅 *TM Pulse:* ${parts.join(' | ')}`;
+  }
+
   return [
     `🙏 *GO GAS EXECUTIVE BRIEF | ${dateLabel}*`,
     ...(staleWarningLine ? [staleWarningLine] : []),
@@ -173,8 +199,36 @@ export function buildExecutiveWhatsAppMessage(telemetry: WhatsAppSalesTelemetry)
     `📈 *Active:* ${telemetry.stations_with_sale}/${telemetry.stations_total} | *Forecast (${forecastDate}):* ${forecastSummary}`,
     ...(targetSummaryLine ? [targetSummaryLine] : []),
     `🚨 *Dry-Out (<1d):* ${dryOutText} | *Zero-Sale:* ${telemetry.zero_sale_count} | 🏆 *Top:* ${topText}`,
+    ...(tmPulseLine ? [tmPulseLine] : []),
     `Kindly review for action. Warm regards, *GO Gas Analytics Desk*`,
   ].join('\n');
+}
+
+export function buildTmGamificationWhatsAppDigest(gamification: TmGamificationData): string {
+  const dateLabel = shortDateFormat(gamification.asOfDate);
+  const lines: string[] = [
+    `🏆 *GO GAS TM GAMIFICATION & TROPHIES | ${dateLabel}*`,
+    `_${gamification.trophyPeriodLabel}_`,
+  ];
+
+  if (gamification.trophies.length > 0) {
+    for (const trophy of gamification.trophies) {
+      lines.push(`🎖️ *${trophy.award}:* ${trophy.tm}${trophy.state ? ` (${trophy.state})` : ''} — ${trophy.metricValue}`);
+    }
+  }
+
+  if (gamification.entries.length > 0) {
+    lines.push('', `📊 *Live Rank Standings:*`);
+    for (const entry of gamification.entries.slice(0, 6)) {
+      const streakPart = entry.streakDays > 0 ? ` | ${entry.streakLabel}` : '';
+      const gapPart = entry.nextRankGapLabel ? ` | ${entry.nextRankGapLabel}` : '';
+      lines.push(
+        `• *#${entry.rank} ${entry.tm}* (${entry.primaryState}) [${entry.rankDeltaLabel}${streakPart}] — ${wholeNumberFormat(entry.totalSaleQty)} L (${entry.mtdPct}% MTD)${gapPart}`,
+      );
+    }
+  }
+
+  return lines.join('\n');
 }
 
 export function buildTmPersonalizedWhatsAppBrief(
@@ -182,6 +236,7 @@ export function buildTmPersonalizedWhatsAppBrief(
   stations: StationRecord[],
   dateStr: string,
   _periodLabel = 'Monthly Daily Target',
+  gamificationEntry?: TmGamificationEntry,
 ): string {
   const tmStations = stations.filter((s) => (s.tm?.trim() || 'Unassigned') === tmName);
   const dateLabel = shortDateFormat(dateStr);
@@ -231,13 +286,32 @@ export function buildTmPersonalizedWhatsAppBrief(
     ? `${belowTargetStns.length}/${tmStations.length} stns below target (${topLaggingList})${declining3mStns.length > 0 ? ` | 3M Decline: ${declining3mStns.length}` : ''}.`
     : 'All assigned stations achieved their daily target today.';
 
-  return [
+  const gamificationLine = gamificationEntry
+    ? `🏅 *Rank:* #${gamificationEntry.rank} (${gamificationEntry.rankDeltaLabel}${gamificationEntry.streakDays > 0 ? `, ${gamificationEntry.streakLabel}` : ''})${gamificationEntry.nextRankGapLabel ? ` | ${gamificationEntry.nextRankGapLabel}` : ''}`
+    : null;
+
+  const lines = [
     `🙏 *GO GAS TERRITORY RESEARCH BRIEF — TM ${tmName} (${dateLabel})*`,
     `Dear *${tmName}*, sharing your concise daily insights:`,
     `🎯 *Daily Target:* ${wholeNumberFormat(totalSale)} / ${wholeNumberFormat(dailyTgt)} L (*${achievePct}%*) | *MTD:* ${mtdPct}% (Required: *${wholeNumberFormat(askingRate)} L/day*)`,
+    ...(gamificationLine ? [gamificationLine] : []),
     `📈 *Projection:* Next-Day ~*${wholeNumberFormat(nextDayProj)} L* | 7d ~*${formatStationLitres(proj7dTotal)}* | EOM Landing: *${eomPct}%*`,
     `💳 *Payment Security:* Digital *${digPct}%* | Cash *${cashPct}%* (₹${wholeNumberFormat(totalCash)})`,
     `⚠️ *Priority Focus:* ${focusSummary}`,
     `Kindly guide your team on target pace & digital QR adoption. Warm regards, *GO Gas Analytics*`,
-  ].join('\n');
+  ];
+
+  let message = lines.join('\n');
+  if (gamificationEntry && countMessageWords(message) > 100) {
+    const compactLines = [
+      `🙏 *GO GAS BRIEF — TM ${tmName} (${dateLabel})*`,
+      `🎯 *Target:* ${wholeNumberFormat(totalSale)}/${wholeNumberFormat(dailyTgt)} L (*${achievePct}%*) | *MTD:* ${mtdPct}% (Req: *${wholeNumberFormat(askingRate)} L/d*)`,
+      `🏅 *Rank:* #${gamificationEntry.rank} (${gamificationEntry.rankDeltaLabel}${gamificationEntry.streakDays > 0 ? `, ${gamificationEntry.streakLabel}` : ''})${gamificationEntry.nextRankGapLitres ? ` | ${gamificationEntry.nextRankGapStations ?? 1} Stn Away (+${wholeNumberFormat(gamificationEntry.nextRankGapLitres)} L)` : ''}`,
+      `📈 *Proj:* Next-Day ~*${wholeNumberFormat(nextDayProj)} L* | EOM *${eomPct}%* | 💳 Dig *${digPct}%* / Cash *${cashPct}%*`,
+      `⚠️ *Focus:* ${focusSummary}`,
+      `Warm regards, *GO Gas Analytics*`,
+    ];
+    message = compactLines.join('\n');
+  }
+  return message;
 }

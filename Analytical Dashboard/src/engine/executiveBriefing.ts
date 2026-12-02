@@ -2,12 +2,15 @@ import type {
   ExecutiveTelemetry,
   ForecastPoint,
   ForecastResult,
+  StationFieldNote,
   StationRecord,
   StockoutRiskStation,
   TMSummary,
+  TmGamificationData,
 } from '../types.js';
 import type { PersonaRecommendation } from './recommendationEvidence.js';
 import { classifyZeroSaleReason } from './formatting.js';
+import { formatTmTrophyLines } from './tmGamification.js';
 
 export interface ExecutiveBriefingRecommendationInput {
   engine_used: 'gemini' | 'deterministic_evidence';
@@ -29,6 +32,8 @@ export type ExecutiveBriefingTelemetry = Pick<
   total_paytm_collection?: number;
   total_cash_collection?: number;
   tm_summary?: TMSummary[];
+  tm_gamification?: TmGamificationData;
+  recent_field_notes?: StationFieldNote[];
   tm_target_meta?: ExecutiveTelemetry['tm_target_meta'];
   stockout_risk_stations: Array<Pick<StockoutRiskStation, 'code' | 'name' | 'days_left'> & Partial<Pick<StockoutRiskStation, 'stock_ltr'>>>;
   forecast: Pick<ForecastResult, 'mape_ensemble' | 'backtest_days'> & {
@@ -266,6 +271,24 @@ export function buildExecutiveBriefingBody(
         })
         .join(', ')}.`,
     );
+  }
+
+  if (telemetry.tm_gamification && telemetry.tm_gamification.entries.length > 0) {
+    const topStandings = telemetry.tm_gamification.entries
+      .slice(0, 5)
+      .map((e) => {
+        const streakPart = e.streakDays > 0 ? `, ${e.streakLabel}` : '';
+        const gapPart = e.nextRankGapLabel ? `; ${e.nextRankGapLabel}` : '';
+        return `#${e.rank} *${e.tm}* (${e.primaryState}, ${e.rankDeltaLabel}${streakPart}${gapPart})`;
+      })
+      .join(', ');
+    fastestTmLines.push(`▸ TM Rank Deltas, Streaks & Next Rank Gap: ${topStandings}.`);
+    const trophyLines = formatTmTrophyLines(telemetry.tm_gamification);
+    if (trophyLines.length > 0) {
+      fastestTmLines.push(
+        `▸ ${telemetry.tm_gamification.trophyPeriodLabel}: ${trophyLines.join(' | ')}.`,
+      );
+    }
   }
 
   // TMs & Stations below daily target & 3-month declining trend

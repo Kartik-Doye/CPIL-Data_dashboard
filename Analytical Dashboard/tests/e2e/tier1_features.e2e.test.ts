@@ -885,7 +885,8 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       assert.equal(cards[0].erp_code, 'REC1');
       assert.match(`${cards[0].headline} ${cards[0].metricValue} ${cards[0].subtext}`, /4,800|4800/);
       assert.equal(cards[1].erp_code, 'CRASH1');
-      assert.match(cards[1].metricValue, /65/);
+      assert.match(`${cards[1].headline} ${cards[1].metricValue} ${cards[1].subtext}`, /65/);
+      assert.match(`${cards[1].headline} ${cards[1].metricValue} ${cards[1].subtext}`, /1,300|1300/);
     });
 
     it('F7-T1-3: populates rank_climber, cash_red_flag, and dry_out_countdown accurately', async () => {

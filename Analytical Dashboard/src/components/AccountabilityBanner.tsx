@@ -161,7 +161,8 @@ export const AccountabilityBanner: React.FC<AccountabilityBannerProps> = ({
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-medium tabular-nums">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  <strong className="font-bold">{summary.closedCount}</strong> Closed
+                  <strong className="font-bold">{summary.closedCount}</strong>{' '}
+                  {summary.asOfDate ? `Closed (${summary.asOfDate})` : 'Closed today'}
                 </span>
                 <span className="text-emerald-600/80 dark:text-emerald-400/80">•</span>
                 <span>
@@ -182,7 +183,7 @@ export const AccountabilityBanner: React.FC<AccountabilityBannerProps> = ({
                   <strong className="font-bold">{summary.ignoredCount}</strong> Ignored
                 </span>
                 {summary.day2PlusIgnoredCount > 0 && (
-                  <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white text-[10px] font-bold">
+                  <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
                     {summary.day2PlusIgnoredCount} Day-2+
                   </span>
                 )}

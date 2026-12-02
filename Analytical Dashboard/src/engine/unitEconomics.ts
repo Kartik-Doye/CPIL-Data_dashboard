@@ -387,12 +387,12 @@ export function computeNetContributionAndCashRisk(
     }
   }
 
-  if (stations.length > 0 && missingPriorPaymentHistoryCount === stations.length) {
+  if (stations.length > 0 && missingPriorPaymentHistoryCount > 0) {
     cashFlags.push({
       field: 'prior_7d_digital_pct',
       scope: 'network',
-      reason: 'Prior 7-day payment mix history is unavailable.',
-      impact: 'Digital-to-cash shift detection (cash_spike_pct) defaults to 0%.',
+      reason: `${missingPriorPaymentHistoryCount}/${stations.length} stations lack prior 7-day payment mix history; cash_spike_pct defaults to 0% for those stations.`,
+      impact: 'Digital-to-cash shift detection (cash_spike_pct) defaults to 0% for stations without prior payment mix history.',
     });
   }
 

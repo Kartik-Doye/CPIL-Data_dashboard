@@ -359,6 +359,14 @@ function isPreviouslyFlaggedStillUnresolved(
   if (tmRow) {
     const target = tmRow.daily_target || 0;
     const metTarget = target > 0 && tmRow.total_sale_qty >= target;
+    if ((metaKind === 'tm_target' || prev.scope_type === 'TM') && target > 0 && !metTarget) {
+      return {
+        unresolved: true,
+        closedReason: '',
+        recoveredLitres: 0,
+        recoveredRs: 0,
+      };
+    }
     const recoveredLitres = roundMetric(prev.daily_impact_litres);
     const avgRsp =
       tmRow.total_sale_qty > 0 && tmRow.total_collection > 0

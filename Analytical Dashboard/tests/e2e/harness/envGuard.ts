@@ -106,10 +106,15 @@ function snapshotAuthTree(authDirPath: string): {
     ? sha256File(activeClientIdPath)
     : null;
 
+  const TRANSIENT_CHROME_RUNTIME = /^(?:\.chrome\.pid|lockfile|DevToolsActivePort|Singleton.*|BrowserMetrics.*|Crashpad.*)$/i;
+
   const files: AuthFileSnapshot[] = [];
   const walkAuth = (dir: string, depth: number) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
+      if (TRANSIENT_CHROME_RUNTIME.test(entry.name)) {
+        continue;
+      }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         // Record top-level and 1st-level session dirs cleanly without recursing into deep live Chrome cache/lock trees

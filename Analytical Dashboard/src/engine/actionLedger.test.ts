@@ -484,3 +484,69 @@ test('createPgActionLedgerStore uses to_char DATE reads, ON CONFLICT upsert, and
   assert.equal(summary.items[0].status, 'OPEN');
   assert.equal(summary.items[1].status, 'CLOSED');
 });
+
+test('keeps omitted TM P1 target-gap recommendation OPEN while tmRow.total_sale_qty < tmRow.daily_target and closes once met', async () => {
+  const store = createInMemoryActionLedgerStore();
+  const baseTm: TMSummary = {
+    tm: 'Elango R',
+    coordinator: 'Senthil M',
+    stations: 10,
+    total_sale_qty: 8000,
+    total_collection: 640000,
+    avg_daily_sale: 800,
+    zero_sale_count: 1,
+    efficiency_pct: 80,
+    daily_target: 10000,
+    primary_state: 'TN',
+  };
+
+  const tmRec = makeP1Rec({
+    id: 'REC-TM-ELANGO',
+    scope_type: 'TM',
+    target_entity: 'Elango R',
+    state: 'Elango R',
+    tm: 'Elango R',
+    decision_title: 'Close Elango R daily target gap',
+  });
+
+  // Day 1: flagged with 2,000 L / ₹1,60,000 gap
+  const day1 = await reconcileActionLedger({
+    saleDate: '2026-11-23',
+    p1Recommendations: [tmRec],
+    stationRows: [],
+    tmRows: [baseTm],
+    store,
+  });
+  assert.equal(day1.entries.length, 1);
+  assert.equal(day1.entries[0].status, 'OPEN');
+  assert.equal(day1.entries[0].ignored_days, 1);
+  assert.equal(day1.entries[0].daily_impact_rs, 160000);
+
+  // Day 2: AI omits TM P1 rec, but Elango R is still at 8,500 < 10,000 target -> must remain OPEN!
+  const day2 = await reconcileActionLedger({
+    saleDate: '2026-11-24',
+    p1Recommendations: [],
+    stationRows: [],
+    tmRows: [{ ...baseTm, total_sale_qty: 8500, total_collection: 680000, efficiency_pct: 85 }],
+    store,
+  });
+  assert.equal(day2.entries.length, 1);
+  assert.equal(day2.entries[0].status, 'OPEN');
+  assert.equal(day2.entries[0].ignored_days, 2);
+  assert.equal(day2.entries[0].cumulative_loss_litres, 4000);
+  assert.equal(day2.entries[0].cumulative_loss_rs, 320000);
+
+  // Day 3: Elango R meets daily target (10,200 >= 10,000) -> transitions to CLOSED
+  const day3 = await reconcileActionLedger({
+    saleDate: '2026-11-25',
+    p1Recommendations: [],
+    stationRows: [],
+    tmRows: [{ ...baseTm, total_sale_qty: 10200, total_collection: 816000, efficiency_pct: 102 }],
+    store,
+  });
+  assert.equal(day3.entries.length, 1);
+  assert.equal(day3.entries[0].status, 'CLOSED');
+  assert.equal(day3.entries[0].closed_reason, 'TM target gap closed');
+  assert.equal(day3.entries[0].recovered_litres, 2000);
+  assert.equal(day3.entries[0].recovered_rs, 160000);
+});

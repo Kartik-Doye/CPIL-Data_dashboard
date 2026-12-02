@@ -13,6 +13,7 @@ import {
 } from './harness/envGuard.js';
 import { createDbAdapter } from './harness/dbAdapter.js';
 import { startServerHarness } from './harness/serverHarness.js';
+import { buildInboundHandlerInput } from './harness/inboundTestHelper.js';
 import {
   buildContactWorkbookBuffer,
   buildDailySalesWorkbookBuffer,
@@ -93,10 +94,10 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
         { erpCode: 'LOW1', stationName: 'Mysore Ring ALDS', state: 'KA', region: 'South', tm: 'Suresh Nair', tmPhone: '919845012345' },
       ];
 
-      const r1 = await handle({ fromPhone: '919876543210', body: '1', now: new Date('2026-12-01T08:00:00Z'), telemetry: tel, mappings, db: adapter });
-      const r2 = await handle({ fromPhone: '919811122233', body: '2 Highway blockade delayed tanker', now: new Date('2026-12-01T08:10:00Z'), telemetry: tel, mappings, db: adapter });
-      const rMy = await handle({ fromPhone: '919845012345', body: 'MY', now: new Date('2026-12-01T08:15:00Z'), telemetry: tel, mappings, db: adapter });
-      const rBad = await handle({ fromPhone: '919999988888', body: '1', now: new Date('2026-12-01T08:20:00Z'), telemetry: tel, mappings, db: adapter });
+      const r1 = await handle(buildInboundHandlerInput({ fromPhone: '919876543210', body: '1', now: new Date('2026-12-01T08:00:00Z'), telemetry: tel, mappings, db: adapter }));
+      const r2 = await handle(buildInboundHandlerInput({ fromPhone: '919811122233', body: '2 Highway blockade delayed tanker', now: new Date('2026-12-01T08:10:00Z'), telemetry: tel, mappings, db: adapter }));
+      const rMy = await handle(buildInboundHandlerInput({ fromPhone: '919845012345', body: 'MY', now: new Date('2026-12-01T08:15:00Z'), telemetry: tel, mappings, db: adapter }));
+      const rBad = await handle(buildInboundHandlerInput({ fromPhone: '919999988888', body: '1', now: new Date('2026-12-01T08:20:00Z'), telemetry: tel, mappings, db: adapter }));
 
       assert.equal(r1.authorized, true);
       assert.equal(r2.authorized, true);
@@ -200,7 +201,7 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
         'div',
         null,
         React.createElement(Navigation, { activeTab: 'master', onChangeTab: () => {} }),
-        React.createElement(Carousel, { cards }),
+        React.createElement(Carousel, { stories: cards }),
         React.createElement(MasterDashboard, { data: tel, filteredStations: tel.all_stations, onNavigateToTab: () => {} }),
       ),
     );
