@@ -21,8 +21,10 @@ import {
   FileCheck2,
   Languages,
   Info,
+  Clock,
+  Flame,
 } from 'lucide-react';
-import { ExecutiveTelemetry, StationRecord } from '../types';
+import { ActionLedgerItem, ExecutiveTelemetry, StationRecord } from '../types';
 import type {
   AiAdvisorConfigStatus,
   AiProviderChoice,
@@ -246,6 +248,33 @@ export const AIRecommendationsReport: React.FC<AIRecommendationsReportProps> = (
     if (found) onSelectStation(found);
   };
 
+  const findLedgerMatch = (rec: PersonaRecommendation): ActionLedgerItem | undefined => {
+    const items = telemetry.action_ledger?.items || [];
+    if (items.length === 0) return undefined;
+    const byId = items.find((item) => item.recommendation_id && item.recommendation_id === rec.id);
+    if (byId) return byId;
+    if (rec.erp_code) {
+      const code = rec.erp_code.trim().toUpperCase();
+      const byErp = items.find((item) => (item.erp_code || '').trim().toUpperCase() === code);
+      if (byErp) return byErp;
+    }
+    if (rec.scope_type === 'TM' && rec.tm) {
+      const tmLower = rec.tm.trim().toLowerCase();
+      const byTm = items.find(
+        (item) => item.scope_type === 'TM' && (item.tm || '').trim().toLowerCase() === tmLower,
+      );
+      if (byTm) return byTm;
+    }
+    if (rec.scope_type === 'State' && rec.state) {
+      const stUpper = rec.state.trim().toUpperCase();
+      const byState = items.find(
+        (item) => item.scope_type === 'State' && (item.state || '').trim().toUpperCase() === stUpper,
+      );
+      if (byState) return byState;
+    }
+    return undefined;
+  };
+
   const renderDecisionCard = (rec: PersonaRecommendation) => {
     const pMeta = PERSONA_META[rec.persona];
     const isExpanded = expandedEvidenceCardId === rec.id;
@@ -270,6 +299,16 @@ export const AIRecommendationsReport: React.FC<AIRecommendationsReportProps> = (
 
     const cb = rec.confidence_breakdown;
     const confTooltip = `Score ${cb.score}/100 = Peers (${cb.peers_count}) + History (${cb.history_days}d) + Backtest MAPE (${cb.backtest_mape_pct !== null ? `${cb.backtest_mape_pct}%` : 'N/A'})`;
+    const ledgerMatch = findLedgerMatch(rec);
+    const ledgerText =
+      ledgerMatch?.counter_label ||
+      (ledgerMatch
+        ? ledgerMatch.status === 'CLOSED'
+          ? `Closed — ${fmtInt(ledgerMatch.recovered_litres)} L (₹${fmtInt(ledgerMatch.recovered_rs)}) recovered`
+          : ledgerMatch.ignored_days >= 2
+            ? `Ignored for ${ledgerMatch.ignored_days} days — ₹${fmtInt(ledgerMatch.cumulative_loss_rs)} lost`
+            : `Day 1 Open — ₹${fmtInt(ledgerMatch.daily_impact_rs)}/day at risk`
+        : null);
 
     return (
       <div
@@ -285,6 +324,28 @@ export const AIRecommendationsReport: React.FC<AIRecommendationsReportProps> = (
             <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${prioColor}`}>
               {rec.priority}
             </span>
+            {ledgerMatch && ledgerText && (
+              <span
+                className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                  ledgerMatch.status === 'CLOSED'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-700'
+                    : ledgerMatch.ignored_days >= 2
+                      ? 'bg-rose-50 text-rose-700 border-rose-300 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-700'
+                      : 'bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-700'
+                }`}
+              >
+                {ledgerMatch.status === 'CLOSED' ? (
+                  <CheckCircle2 className="w-3 h-3" />
+                ) : ledgerMatch.ignored_days >= 2 ? (
+                  <Flame className="w-3 h-3" />
+                ) : (
+                  <Clock className="w-3 h-3" />
+                )}
+                <span>
+                  {ledgerMatch.status}: {ledgerText}
+                </span>
+              </span>
+            )}
             <span
               className={`text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded border ${
                 rec.what_happens_if_done.projection_available
@@ -827,6 +888,21 @@ export const AIRecommendationsReport: React.FC<AIRecommendationsReportProps> = (
           {/* SECTION 1: MULTI-PERSONA EXECUTIVE DECISIONS */}
           {sectionTab === 'decisions' && (
             <div className="space-y-4">
+              {telemetry.action_ledger && (
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="font-bold text-slate-800 dark:text-slate-200">
+                      Action Memory Ledger ({telemetry.action_ledger.asOfDate}):
+                    </span>
+                    <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                      {telemetry.action_ledger.closedCount} Closed (₹{fmtInt(telemetry.action_ledger.closedRecoveredRs)} / {fmtInt(telemetry.action_ledger.closedRecoveredLitres)} L recovered)
+                    </span>
+                    <span className="font-mono font-semibold text-rose-700 dark:text-rose-400">
+                      {telemetry.action_ledger.ignoredCount} Open ({telemetry.action_ledger.day2PlusIgnoredCount} Day 2+, ₹{fmtInt(telemetry.action_ledger.dailyBledRs)}/day at risk)
+                    </span>
+                  </div>
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 {(['all', 'cmd', 'sales', 'logistics', 'analyst'] as const).map((pKey) => {
                   const count =

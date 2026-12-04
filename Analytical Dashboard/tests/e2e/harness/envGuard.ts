@@ -106,10 +106,13 @@ function snapshotAuthTree(authDirPath: string): {
     ? sha256File(activeClientIdPath)
     : null;
 
-  const TRANSIENT_CHROME_RUNTIME = /^(?:\.chrome\.pid|lockfile|DevToolsActivePort|Singleton.*|BrowserMetrics.*|Crashpad.*)$/i;
+  const TRANSIENT_CHROME_RUNTIME =
+    /^(?:\.chrome\.pid|lockfile|LOCK|LOG(?:\.old)?|CURRENT|MANIFEST-.*|DevToolsActivePort|Singleton.*|BrowserMetrics.*|Crashpad.*|.*\.log|.*-journal|.*-wal|.*-shm|the-real-index|index|QuotaManager(?:-journal)?|DIPS(?:-wal)?|ukm_db(?:-wal)?|TransportSecurity|Variations.*)$/i;
+  const TRANSIENT_CHROME_DIRS =
+    /^(?:Code Cache|Cache|GPUCache|GrShaderCache|ShaderCache|GraphiteDawnCache|DawnGraphiteCache|DawnWebGPUCache|Service Worker|Session Storage|Shared Dictionary|blob_storage|component_crx_cache|extensions_crx_cache|Safe Browsing|Safe Browsing Network|OptimizationGuidePredictionModels|optimization_guide_hint_cache_store|Crashpad|Network|Local Storage|WebStorage|Sessions|Sessions_Encrypted|segmentation_platform|https_web\.whatsapp\.com_0\.indexeddb\.leveldb|https_web\.whatsapp\.com_0\.indexeddb\.blob|Sync Data|AutofillStrikeDatabase|BudgetDatabase|Site Characteristics Database|VideoDecodeStats|shared_proto_db|Feature Engagement Tracker|Platform Notifications)$/i;
 
   const files: AuthFileSnapshot[] = [];
-  const walkAuth = (dir: string, depth: number) => {
+  const walkAuth = (dir: string) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (TRANSIENT_CHROME_RUNTIME.test(entry.name)) {
@@ -117,12 +120,12 @@ function snapshotAuthTree(authDirPath: string): {
       }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        // Record top-level and 1st-level session dirs cleanly without recursing into deep live Chrome cache/lock trees
+        if (TRANSIENT_CHROME_DIRS.test(entry.name)) {
+          continue;
+        }
         const rel = path.relative(authDirPath, full).replace(/\\/g, '/');
         files.push({ relativePath: `${rel}/`, size: 0, sha256: null });
-        if (depth < 1) {
-          walkAuth(full, depth + 1);
-        }
+        walkAuth(full);
       } else if (entry.isFile()) {
         const rel = path.relative(authDirPath, full).replace(/\\/g, '/');
         let size = 0;
@@ -132,19 +135,17 @@ function snapshotAuthTree(authDirPath: string): {
           size = -1;
         }
         let sha256: string | null = null;
-        if (entry.name === '.active_client_id') {
-          try {
-            sha256 = sha256File(full);
-          } catch {
-            sha256 = null;
-          }
+        try {
+          sha256 = sha256File(full);
+        } catch {
+          sha256 = null;
         }
         files.push({ relativePath: rel, size, sha256 });
       }
     }
   };
 
-  walkAuth(authDirPath, 0);
+  walkAuth(authDirPath);
   files.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
   return { sessionDirs, activeClientIdSha256, files };
 }
@@ -257,6 +258,7 @@ export function verifyWorkspaceIntegrity(snapshot: WorkspaceIntegritySnapshot): 
     const before = snapshot.authFiles[i];
     const after = currentAuth.files[i];
     assert.equal(after.relativePath, before.relativePath, '.wwebjs_auth file list altered');
+    assert.equal(after.size, before.size, `.wwebjs_auth/${before.relativePath} size altered`);
     if (before.sha256 !== null) {
       assert.equal(after.sha256, before.sha256, `.wwebjs_auth/${before.relativePath} hash altered`);
     }

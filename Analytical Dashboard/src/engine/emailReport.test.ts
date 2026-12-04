@@ -344,3 +344,252 @@ test('includes Fastest Target-Achieving TMs and Gemini AI Strategic Recommendati
   assert.ok(tmSheet);
   assert.equal(tmSheet.getRow(2).getCell(2).value, 'Praveen Kumar');
 });
+
+test('buildExecutiveEmail stays synchronous, preserves 9 core bullets, and renders R3 field notes and R4 TM gamification/trophies', () => {
+  const { text, html } = buildExecutiveEmail({
+    date: '2026-11-27',
+    previous_date: '2026-11-26',
+    stations_with_sale: 312,
+    stations_total: 316,
+    zero_sale_count: 4,
+    total_sale_qty: 342850,
+    total_collection: 26433735,
+    effective_rsp: 77.1,
+    total_free_sale_litres: 820,
+    total_paytm_collection: 7820500,
+    forecast: {
+      predicted_total_7d: 2415400,
+      mape_ensemble: 6.8,
+      backtest_days: 14,
+      forecast: [{ date: '2026-11-28', predicted_qty: 348200, p10: 320000, p90: 375000 }],
+    },
+    stockout_risk_stations: [],
+    tm_gamification: {
+      asOfDate: '2026-11-27',
+      previousDate: '2026-11-26',
+      trophyPeriodLabel: 'Friday Trophy Awards (2026-11-27)',
+      trophies: [
+        {
+          award: 'TM of the Week',
+          tm: 'Praveen Kumar',
+          state: 'KA',
+          metricLabel: '7d Avg Efficiency',
+          metricValue: '109.2%',
+          summaryLine: 'TM of the Week: Praveen Kumar (KA) — 109.2% target pace (🔥 4d)',
+        },
+        {
+          award: 'Turnaround TM',
+          tm: 'Elango R',
+          state: 'TN',
+          metricLabel: 'Rank Climb',
+          metricValue: '▲2 Ranks',
+          summaryLine: 'Turnaround TM: Elango R (TN) — ▲2 Ranks to #2',
+        },
+        {
+          award: 'Digital Champion',
+          tm: 'Elango R',
+          state: 'TN',
+          metricLabel: 'Digital Collection Share',
+          metricValue: '64.5%',
+          summaryLine: 'Digital Champion: Elango R (TN) — 64.5% Paytm/UPI digital',
+        },
+      ],
+      entries: [
+        {
+          tm: 'Praveen Kumar',
+          primaryState: 'KA',
+          rank: 1,
+          previousRank: 1,
+          rankDelta: 0,
+          rankDeltaLabel: '—',
+          streakDays: 4,
+          streakLabel: '🔥 4d',
+          nextRankTm: null,
+          nextRankGapLitres: null,
+          nextRankGapStations: null,
+          nextRankGapLabel: null,
+          mtdPct: 105.4,
+          digitalPct: 52.1,
+          totalSaleQty: 5754,
+          dailyTarget: 5121,
+        },
+        {
+          tm: 'Elango R',
+          primaryState: 'TN',
+          rank: 2,
+          previousRank: 4,
+          rankDelta: 2,
+          rankDeltaLabel: '▲2',
+          streakDays: 2,
+          streakLabel: '🔥 2d',
+          nextRankTm: 'Praveen Kumar',
+          nextRankGapLitres: 420,
+          nextRankGapStations: 1,
+          nextRankGapLabel: '1 Station Away (+420 L to #1 Praveen Kumar)',
+          mtdPct: 98.5,
+          digitalPct: 64.5,
+          totalSaleQty: 14800,
+          dailyTarget: 15000,
+        },
+      ],
+    },
+    recent_field_notes: [
+      {
+        note_date: '2026-11-27',
+        erp_code: 'TN01',
+        station_name: 'Chennai North',
+        tm: 'Elango R',
+        sender_phone: '919876543210',
+        sender_role: 'TM',
+        command_type: '2',
+        action_status: 'Open',
+        reason_text: 'Dispenser valve calibration in progress',
+        created_at: '2026-11-27T08:15:00.000Z',
+      },
+      {
+        note_date: '2026-11-27',
+        erp_code: 'KA02',
+        station_name: 'Kolar Highway',
+        tm: 'Praveen Kumar',
+        sender_phone: '919876500001',
+        sender_role: 'TM',
+        command_type: '1',
+        action_status: 'Tanker Dispatched',
+        reason_text: 'Tanker Dispatched by TM Praveen Kumar',
+        created_at: '2026-11-27T07:45:00.000Z',
+      },
+    ],
+  });
+
+  // Core 9-bullet & ending invariants preserved
+  assert.equal((text.match(/•/g) || []).length, 9);
+  assert.match(text, /\n\nThanks,\n$/);
+
+  // R3 field notes in text & HTML
+  assert.match(text, /FIELD REASONS & WHATSAPP DISPATCH UPDATES \(2\)/);
+  assert.match(text, /Dispenser valve calibration in progress/);
+  assert.match(html, /Station Field Notes &amp; WhatsApp Replies/);
+  assert.match(html, /Dispenser valve calibration in progress/);
+  assert.match(html, /Tanker Dispatched/);
+
+  // R4 gamification & Friday/Monday trophy lines in text & HTML
+  assert.match(text, /Friday Trophy Awards/);
+  assert.match(text, /TM of the Week: Praveen Kumar \(KA\)/);
+  assert.match(text, /Turnaround TM: Elango R \(TN\)/);
+  assert.match(text, /Digital Champion: Elango R \(TN\)/);
+  assert.match(text, /1 Station Away \(\+420 L to #1 Praveen Kumar\)/);
+  assert.match(html, /Live TM Gamification/);
+  assert.match(html, /1 Station Away \(\+420 L to #1 Praveen Kumar\)/);
+  // HTML should NOT duplicate TM Rank Deltas row inside the core Performance table when Live TM Gamification table is rendered
+  assert.doesNotMatch(html, /TM Rank Deltas, Streaks &amp; Next Rank Gap/);
+});
+
+test('buildExecutiveEmail renders Action Ledger summary, gates Wednesday trophies, and sanitizes literal bullets in notes/ledger', () => {
+  const { text, html } = buildExecutiveEmail({
+    date: '2026-11-25', // Wednesday (non-trophy day)
+    stations_with_sale: 310,
+    stations_total: 316,
+    zero_sale_count: 6,
+    total_sale_qty: 320000,
+    total_collection: 24640000,
+    effective_rsp: 77,
+    total_free_sale_litres: 500,
+    total_paytm_collection: 7500000,
+    forecast: {
+      predicted_total_7d: 2240000,
+      mape_ensemble: 5.1,
+      backtest_days: 14,
+      forecast: [{ date: '2026-11-26', predicted_qty: 325000, p10: 300000, p90: 350000 }],
+    },
+    stockout_risk_stations: [],
+    tm_gamification: {
+      asOfDate: '2026-11-25', // Wednesday
+      previousDate: '2026-11-24',
+      trophyPeriodLabel: 'Weekly Trophy Race (2026-11-25)',
+      trophies: [
+        {
+          award: 'TM of the Week',
+          tm: 'Praveen Kumar',
+          state: 'KA',
+          metricLabel: '7d Avg Efficiency',
+          metricValue: '108.0%',
+          summaryLine: 'TM of the Week: Praveen Kumar (KA) — 108.0% target pace',
+        },
+      ],
+      entries: [
+        {
+          tm: 'Praveen Kumar',
+          primaryState: 'KA',
+          rank: 1,
+          previousRank: 1,
+          rankDelta: 0,
+          rankDeltaLabel: '—',
+          streakDays: 3,
+          streakLabel: '🔥 3d',
+          nextRankTm: null,
+          nextRankGapLitres: null,
+          nextRankGapStations: null,
+          nextRankGapLabel: null,
+          mtdPct: 104,
+          digitalPct: 50,
+          totalSaleQty: 5400,
+          dailyTarget: 5000,
+        },
+      ],
+    },
+    recent_field_notes: [
+      {
+        note_date: '2026-11-25',
+        erp_code: 'TN01',
+        station_name: 'Chennai North',
+        tm: 'Elango R',
+        sender_phone: '919876543210',
+        sender_role: 'TM',
+        command_type: '2',
+        action_status: 'Open',
+        reason_text: 'Valve issue • awaiting spare <script>alert(1)</script>',
+        created_at: '2026-11-25T08:15:00.000Z',
+      },
+    ],
+    action_ledger: {
+      asOfDate: '2026-11-25',
+      closedCount: 1,
+      closedRecoveredLitres: 2400,
+      closedRecoveredRs: 184800,
+      ignoredCount: 1,
+      day2PlusIgnoredCount: 1,
+      dailyBledRs: 92400,
+      cumulativeLossRs: 277200,
+      items: [
+        {
+          action_key: 'ZERO_SALE:TN02',
+          priority: 'P1 - Immediate',
+          target_entity: 'TN02 — Madurai Bypass',
+          owner: 'Elango R / Kalyani',
+          decision_title: 'Restore zero-sale station • TN02',
+          first_flagged_date: '2026-11-23',
+          last_seen_date: '2026-11-25',
+          status: 'OPEN',
+          ignored_days: 3,
+          daily_impact_rs: 92400,
+          daily_impact_litres: 1200,
+          cumulative_loss_rs: 277200,
+          cumulative_loss_litres: 3600,
+          recovered_rs: 0,
+          recovered_litres: 0,
+          counter_label: 'Ignored for 3 days — ₹2.77L lost since Monday',
+        },
+      ],
+    },
+  });
+
+  assert.equal((text.match(/•/g) || []).length, 9);
+  assert.match(text, /\n\nThanks,\n$/);
+  assert.doesNotMatch(text, /TM of the Week:/);
+  assert.doesNotMatch(html, /🏆 TM of the Week/);
+  assert.match(text, /ACTION MEMORY & ACCOUNTABILITY LEDGER/);
+  assert.match(text, /Elango R \/ Kalyani/);
+  assert.match(html, /Action Memory &amp; Accountability Ledger/);
+  assert.match(html, /Ignored for 3 days/);
+  assert.doesNotMatch(html, /<script>/);
+});

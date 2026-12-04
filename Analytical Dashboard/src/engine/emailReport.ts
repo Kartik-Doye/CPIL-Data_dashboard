@@ -4,6 +4,7 @@ import nodemailer from 'nodemailer';
 import ExcelJS from 'exceljs';
 import { fileURLToPath } from 'node:url';
 import type {
+  ActionLedgerSummary,
   ExecutiveTelemetry,
   ForecastPoint,
   ForecastResult,
@@ -23,6 +24,7 @@ import { classifyZeroSaleReason } from './formatting.js';
 import { getStatePeriodView, getTMPeriodView } from './analyticsViews.js';
 import { recommendTanker } from './tanker.js';
 import { generateExecutiveRecommendations } from './recommendationAdvisor.js';
+import { isFridayOrMonday } from './tmGamification.js';
 import {
   formatStationFieldNotesSection,
   loadStationFieldNotesForEmail,
@@ -59,6 +61,7 @@ type ExecutiveEmailTelemetry = Omit<
   previous_date?: string | null;
   tm_gamification?: TmGamificationData;
   recent_field_notes?: StationFieldNote[];
+  action_ledger?: ActionLedgerSummary;
 };
 
 const number = (value: number) => value.toLocaleString('en-IN', {
@@ -438,6 +441,89 @@ export async function buildStationWorkbook(
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
+function formatActionLedgerEmailSection(
+  ledger: ActionLedgerSummary | undefined,
+  reportDateLabel: string,
+): { text: string; html: string } | null {
+  if (!ledger || !ledger.items || ledger.items.length === 0) return null;
+
+  const sanitizeBullet = (val: string) => val.replace(/•/g, '-');
+  const orderedItems = [...ledger.items]
+    .sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'OPEN' ? -1 : 1;
+      if (a.status === 'OPEN') {
+        return (b.ignored_days || 0) - (a.ignored_days || 0) || (b.cumulative_loss_rs || 0) - (a.cumulative_loss_rs || 0);
+      }
+      return (b.recovered_rs || 0) - (a.recovered_rs || 0);
+    })
+    .slice(0, 6);
+
+  const headerDate = sanitizeBullet(ledger.asOfDate || reportDateLabel);
+  const textLines: string[] = [
+    `*ACTION MEMORY & ACCOUNTABILITY LEDGER (${headerDate})*`,
+    `▸ Summary: *${ledger.closedCount} Closed* (recovered *${number(ledger.closedRecoveredLitres)} L* / *₹${number(ledger.closedRecoveredRs)}*) | *${ledger.ignoredCount} Open* (*${ledger.day2PlusIgnoredCount} Day-2+ ignored*, *₹${number(ledger.dailyBledRs)}/day* bled, *₹${number(ledger.cumulativeLossRs)}* cumulative loss).`,
+    ...orderedItems.map((item) => {
+      const statusTag = item.status === 'CLOSED' ? 'CLOSED' : `IGNORED D${item.ignored_days || 1}`;
+      const title = sanitizeBullet(item.decision_title || '');
+      const entity = sanitizeBullet(item.target_entity || '');
+      const owner = sanitizeBullet(item.owner || 'Unassigned');
+      const counter = sanitizeBullet(
+        item.counter_label ||
+          (item.status === 'CLOSED'
+            ? `Recovered ₹${number(item.recovered_rs || 0)} (${number(item.recovered_litres || 0)} L)`
+            : `Ignored ${item.ignored_days}d — ₹${number(item.cumulative_loss_rs || 0)} cumulative loss`),
+      );
+      return `▸ [${statusTag}] *${title}* (${entity}) — ${counter} | Owner: *${owner}*`;
+    }),
+  ];
+
+  const html = `
+    <h2 style="margin:24px 0 8px;font-size:13px;color:#991b1b;text-transform:uppercase;letter-spacing:0.5px">📌 Action Memory &amp; Accountability Ledger (${escapeHtml(ledger.asOfDate || reportDateLabel)})</h2>
+    <div style="padding:10px 12px;border:1px solid #fecaca;border-radius:6px;background:#fef2f2;font-size:12px;color:#1f2937;margin-bottom:10px">
+      <strong>Closed:</strong> ${ledger.closedCount} (${escapeHtml(number(ledger.closedRecoveredLitres))} L / ₹${escapeHtml(number(ledger.closedRecoveredRs))} recovered) &nbsp;|&nbsp;
+      <strong>Ignored:</strong> ${ledger.ignoredCount} (${ledger.day2PlusIgnoredCount} Day-2+, ₹${escapeHtml(number(ledger.dailyBledRs))}/day bled, ₹${escapeHtml(number(ledger.cumulativeLossRs))} cumulative loss)
+    </div>
+    <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-bottom:18px">
+      <thead>
+        <tr style="background:#991b1b;color:#ffffff;text-align:left">
+          <th style="padding:7px;border:1px solid #fecaca">Status</th>
+          <th style="padding:7px;border:1px solid #fecaca">Action &amp; Entity</th>
+          <th style="padding:7px;border:1px solid #fecaca">Accountability Counter</th>
+          <th style="padding:7px;border:1px solid #fecaca">Owner</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${orderedItems
+          .map((item) => {
+            const isClosed = item.status === 'CLOSED';
+            const badgeText = isClosed ? 'CLOSED' : `IGNORED D${item.ignored_days || 1}`;
+            const badgeColor = isClosed ? '#047857' : '#b91c1c';
+            const badgeBg = isClosed ? '#ecfdf5' : '#fef2f2';
+            const counter =
+              item.counter_label ||
+              (isClosed
+                ? `Recovered ₹${number(item.recovered_rs || 0)} (${number(item.recovered_litres || 0)} L)`
+                : `Ignored ${item.ignored_days}d — ₹${number(item.cumulative_loss_rs || 0)} cumulative loss`);
+            return `
+              <tr>
+                <td style="padding:6px 7px;border:1px solid #e2e8f0"><span style="display:inline-block;padding:2px 6px;border-radius:4px;background:${badgeBg};color:${badgeColor};font-size:10.5px;font-weight:bold">${escapeHtml(badgeText)}</span></td>
+                <td style="padding:6px 7px;border:1px solid #e2e8f0"><strong>${escapeHtml(item.decision_title)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(item.target_entity)}</div></td>
+                <td style="padding:6px 7px;border:1px solid #e2e8f0;color:#334155">${escapeHtml(counter)}</td>
+                <td style="padding:6px 7px;border:1px solid #e2e8f0;font-weight:bold">${escapeHtml(item.owner || 'Unassigned')}</td>
+              </tr>
+            `;
+          })
+          .join('')}
+      </tbody>
+    </table>
+  `;
+
+  return {
+    text: textLines.join('\n'),
+    html,
+  };
+}
+
 export function buildExecutiveEmail(
   telemetry: ExecutiveEmailTelemetry,
   recommendationReport?: ExecutiveBriefingRecommendationInput,
@@ -451,8 +537,15 @@ export function buildExecutiveEmail(
     ? { ...telemetry, tm_summary: tmSummaryList }
     : telemetry;
 
+  const hasDedicatedTmGamificationHtml = Boolean(
+    telemetryWithTm.tm_gamification && telemetryWithTm.tm_gamification.entries.length > 0,
+  );
   const fullTextBriefing = buildExecutiveBriefingBody(telemetryWithTm, recommendationReport);
-  const coreHtmlBriefing = buildExecutiveBriefingBody(telemetryWithTm);
+  const coreHtmlBriefing = buildExecutiveBriefingBody(
+    hasDedicatedTmGamificationHtml
+      ? { ...telemetryWithTm, tm_gamification: undefined }
+      : telemetryWithTm,
+  );
   const sectionHeadingColors = new Map([
     ['🟢 *PERFORMANCE*', '#15803d'],
     ['🟠 *EXCEPTIONS*', '#c2410c'],
@@ -692,17 +785,30 @@ export function buildExecutiveEmail(
       `
       : '';
 
+  const sanitizedFieldNotes = telemetry.recent_field_notes?.map((note) => ({
+    ...note,
+    station_name: note.station_name ? note.station_name.replace(/•/g, '-') : note.station_name,
+    tm: note.tm ? note.tm.replace(/•/g, '-') : note.tm,
+    action_status: note.action_status ? note.action_status.replace(/•/g, '-') : note.action_status,
+    reason_text: note.reason_text ? note.reason_text.replace(/•/g, '-') : note.reason_text,
+  }));
+
   const fieldNotesSection =
-    telemetry.recent_field_notes && telemetry.recent_field_notes.length > 0
-      ? formatStationFieldNotesSection(telemetry.recent_field_notes, { dateLabel: reportDate })
+    sanitizedFieldNotes && sanitizedFieldNotes.length > 0
+      ? formatStationFieldNotesSection(sanitizedFieldNotes, { dateLabel: reportDate })
       : null;
 
+  const actionLedgerSection = formatActionLedgerEmailSection(telemetry.action_ledger, reportDate);
+
+  const isTrophyAwardDay = Boolean(
+    telemetry.tm_gamification && isFridayOrMonday(telemetry.tm_gamification.asOfDate).isAwardDay,
+  );
   const tmGamificationHtml =
     telemetry.tm_gamification && telemetry.tm_gamification.entries.length > 0
       ? `
-      <h2 style="margin:24px 0 8px;font-size:13px;color:#7c2d12;text-transform:uppercase;letter-spacing:0.5px">🏅 ${escapeHtml(telemetry.tm_gamification.trophyPeriodLabel)} &amp; Live TM Gamification</h2>
+      <h2 style="margin:24px 0 8px;font-size:13px;color:#7c2d12;text-transform:uppercase;letter-spacing:0.5px">🏅 ${isTrophyAwardDay ? `${escapeHtml(telemetry.tm_gamification.trophyPeriodLabel)} &amp; ` : ''}Live TM Gamification</h2>
       ${
-        telemetry.tm_gamification.trophies.length > 0
+        isTrophyAwardDay && telemetry.tm_gamification.trophies.length > 0
           ? `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px">
               ${telemetry.tm_gamification.trophies
                 .map(
@@ -755,8 +861,8 @@ export function buildExecutiveEmail(
 
   return {
     subject: `GO Gas Daily Operations Brief | ${reportDate}`,
-    text: `${fullTextBriefing.text}${fieldNotesSection && fieldNotesSection.count > 0 ? `\n\n${fieldNotesSection.text}` : ''}\n\nThanks,\n`,
-    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlParts.join('')}${aiRecommendationsHtml}${tmGamificationHtml}${fastestTmHtml}${stateTableHtml}${tmTableHtml}${fieldNotesSection ? fieldNotesSection.html : ''}<p style="margin:24px 0 8px">Thanks,</p><p style="margin:0"><img src="cid:kartik-signature" alt="Kartik Doye email signature" width="416" style="display:block;width:416px;max-width:100%;height:auto"></p></div>`,
+    text: `${fullTextBriefing.text}${actionLedgerSection ? `\n\n${actionLedgerSection.text}` : ''}${fieldNotesSection && fieldNotesSection.count > 0 ? `\n\n${fieldNotesSection.text}` : ''}\n\nThanks,\n`,
+    html: `<div style="max-width:680px;margin:0 auto;font-family:Arial,sans-serif;color:#1f2937;font-size:14px;line-height:1.55"><p style="margin:0 0 18px"><img src="cid:company-logo" alt="Confidence Group" width="200" style="display:block;width:200px;max-width:100%;height:auto"></p>${htmlParts.join('')}${actionLedgerSection ? actionLedgerSection.html : ''}${aiRecommendationsHtml}${tmGamificationHtml}${fastestTmHtml}${stateTableHtml}${tmTableHtml}${fieldNotesSection ? fieldNotesSection.html : ''}<p style="margin:24px 0 8px">Thanks,</p><p style="margin:0"><img src="cid:kartik-signature" alt="Kartik Doye email signature" width="416" style="display:block;width:416px;max-width:100%;height:auto"></p></div>`,
   };
 }
 

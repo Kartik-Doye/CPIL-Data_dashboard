@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import React from 'react';
@@ -48,7 +49,7 @@ after(() => {
 });
 
 describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
-  it('envGuard: verifies single root .env, zero nested .env*, and intact .wwebjs_auth/', () => {
+  it('envGuard: verifies single root .env, zero nested .env*, and intact .wwebjs_auth/ including depth>=1 checks', () => {
     const repoRoot = getRepoRoot();
     const scan = findEnvFiles(repoRoot);
     assert.deepEqual(scan.actualEnvFiles, ['.env']);
@@ -56,6 +57,40 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
     assert.ok(fs.existsSync(path.join(repoRoot, '.wwebjs_auth', '.active_client_id')));
     assert.ok(rootSnapshot.authSessionDirs.some((d) => d.startsWith('session-go-gas-')));
     verifyWorkspaceIntegrity(rootSnapshot);
+
+    const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gogas-envguard-self-'));
+    try {
+      fs.writeFileSync(path.join(probeRoot, '.env'), 'PORT=5050\n', 'utf-8');
+      const sessionDir = path.join(probeRoot, '.wwebjs_auth', 'session-go-gas-probe');
+      const idxDir = path.join(sessionDir, 'IndexedDB');
+      fs.mkdirSync(idxDir, { recursive: true });
+      fs.writeFileSync(path.join(probeRoot, '.wwebjs_auth', '.active_client_id'), 'go-gas-probe', 'utf-8');
+      const cookiesPath = path.join(sessionDir, 'Cookies');
+      const ldbPath = path.join(idxDir, '000001.ldb');
+      fs.writeFileSync(cookiesPath, 'cookie-data-v1', 'utf-8');
+      fs.writeFileSync(ldbPath, 'ldb-data-v1', 'utf-8');
+
+      const probeSnap = snapshotWorkspaceIntegrity(probeRoot);
+
+      // Transient runtime lockfile must be ignored
+      fs.writeFileSync(path.join(sessionDir, 'lockfile'), '1234', 'utf-8');
+      verifyWorkspaceIntegrity(probeSnap);
+
+      // Same-size 1-byte modification on depth-1 file must be caught (sha256)
+      fs.writeFileSync(cookiesPath, 'cookie-data-v2', 'utf-8');
+      assert.throws(() => verifyWorkspaceIntegrity(probeSnap), /hash altered/i);
+
+      // Size change on depth-1 file must be caught
+      fs.writeFileSync(cookiesPath, 'cookie-data-v1-extended', 'utf-8');
+      assert.throws(() => verifyWorkspaceIntegrity(probeSnap), /size altered/i);
+      fs.writeFileSync(cookiesPath, 'cookie-data-v1', 'utf-8');
+
+      // Deletion of depth-2 file must be caught
+      fs.unlinkSync(ldbPath);
+      assert.throws(() => verifyWorkspaceIntegrity(probeSnap), /file count changed/i);
+    } finally {
+      fs.rmSync(probeRoot, { recursive: true, force: true });
+    }
   });
 
   it('pgShim: enforces bot_reader read-only, constraints, state_map merges, and transaction rollback', async () => {
@@ -125,6 +160,95 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
       /forced rollback/,
     );
     assert.equal(shim.getRows('action_ledger').length, 0);
+  });
+
+  it('pgShim: supports to_char, COUNT(*) key, OR/LIKE/ILIKE/interval WHERE, DDL validation, and bot_loader DELETE grants', async () => {
+    const shim = new PgShimDatabase();
+    const ledgerMod = await loadTargetModule('actionLedger');
+    const gamMod = await loadTargetModule('tmGamification');
+
+    await shim.query(
+      `INSERT INTO action_ledger (
+         action_key, target_entity, owner, decision_title,
+         first_flagged_date, last_seen_date, status, daily_impact_rs
+       ) VALUES ('k-tochar', 'Z001', 'Ravi Salvi', 'Restart Z001', '2026-12-01', '2026-12-01', 'OPEN', 78000)`,
+      [],
+      'bot_loader',
+    );
+    await shim.query(
+      `UPDATE action_ledger SET erp_code = 'Z001' WHERE action_key = 'k-tochar'`,
+      [],
+      'bot_loader',
+    );
+
+    // to_char + createPgActionLedgerStore().loadEntries() returns real YYYY-MM-DD dates
+    const createStore = ledgerMod.createPgActionLedgerStore;
+    const store = createStore({
+      query: async (sql: string, params: any[] = []) => shim.query(sql, params, 'bot_reader').rows,
+      queryLoader: async (sql: string, params: any[] = []) => shim.query(sql, params, 'bot_loader').rows,
+      withLoaderTransaction: async (fn: any) =>
+        shim.withTransaction('bot_loader', () =>
+          fn({ query: async (sql: string, params: any[] = []) => shim.query(sql, params, 'bot_loader') }),
+        ),
+      isLoaderConfigured: () => true,
+    });
+    const loaded = await store.loadEntries();
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].first_flagged_date, '2026-12-01');
+    assert.equal(loaded[0].last_seen_date, '2026-12-01');
+
+    // SELECT COUNT(*) without AS alias returns key 'count'
+    const cntRes = shim.query('SELECT COUNT(*) FROM action_ledger', [], 'bot_reader');
+    assert.equal(cntRes.rows[0].count, 1);
+    assert.equal('count___' in cntRes.rows[0], false);
+
+    // WHERE LIKE / ILIKE / OR
+    assert.equal(shim.query("SELECT * FROM action_ledger WHERE erp_code LIKE 'NO_MATCH%'", [], 'bot_reader').rows.length, 0);
+    assert.equal(shim.query("SELECT * FROM action_ledger WHERE erp_code ILIKE 'z00%'", [], 'bot_reader').rows.length, 1);
+    assert.equal(shim.query("SELECT * FROM action_ledger WHERE status = 'CLOSED' OR status = 'OPEN'", [], 'bot_reader').rows.length, 1);
+
+    // Unsupported WHERE operator throws 0A000 instead of matching silently
+    assert.throws(
+      () => shim.query("SELECT * FROM action_ledger WHERE erp_code ~ 'Z001'", [], 'bot_reader'),
+      (err: any) => err instanceof PgShimError && err.code === '0A000',
+    );
+
+    // Date interval arithmetic in loadTmRankSnapshotsHistory filters out-of-window rows
+    await shim.query(
+      `INSERT INTO tm_rank_snapshots (snapshot_date, tm, state, rank, total_sale_qty, daily_target, efficiency_pct, mtd_pct, digital_pct, streak_days)
+       VALUES ('2026-10-01', 'Elango R', 'TN', 1, 1500, 1400, 107, 100, 60, 1),
+              ('2026-12-01', 'Elango R', 'TN', 1, 2000, 1800, 111, 105, 65, 2)`,
+      [],
+      'bot_loader',
+    );
+    const snapHistory = await gamMod.loadTmRankSnapshotsHistory('2026-12-01', 30, {
+      query: async (sql: string, params: any[] = []) => shim.query(sql, params, 'bot_reader').rows,
+    });
+    assert.deepEqual(
+      snapHistory.map((p: any) => p.date),
+      ['2026-12-01'],
+    );
+
+    // Malformed DDL throws 42601
+    assert.throws(
+      () => shim.query('CREATE TABLE broken ( @@@ INVALID )', [], 'admin'),
+      (err: any) => err instanceof PgShimError && err.code === '42601',
+    );
+
+    // bot_loader DELETE disallowed on 03/04 tables, allowed on sale_tracker
+    for (const tbl of ['action_ledger', 'station_field_notes', 'whatsapp_inbound_log', 'tm_rank_snapshots', 'station_contact_mapping']) {
+      assert.throws(
+        () => shim.query(`DELETE FROM ${tbl}`, [], 'bot_loader'),
+        (err: any) => err instanceof PgShimError && err.code === '42501',
+      );
+    }
+    shim.query(
+      `INSERT INTO sale_tracker (erp_code, sale_date, sale_qty) VALUES ('DODO4', '2026-12-01', 1000)`,
+      [],
+      'bot_loader',
+    );
+    const delTracker = shim.query(`DELETE FROM sale_tracker WHERE sale_date = '2026-12-01'`, [], 'bot_loader');
+    assert.equal(delTracker.rowCount, 1);
   });
 
   it('dbAdapter: auto-selects shim when offline and never masks --live failures', async () => {
@@ -251,7 +375,9 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
     }
   });
 
-  it('serverHarness: boots server.ts isolated on ephemeral port, ingests Day-1 sale.xlsx, and queries telemetry', async () => {
+  it('serverHarness: boots server.ts isolated on ephemeral port, ingests Day-1 sale.xlsx, dispatches WA+Email, and cleans up timers', async () => {
+    const beforeResources: string[] = (process as any).getActiveResourcesInfo?.() || [];
+    const beforeTimeouts = beforeResources.filter((r) => r === 'Timeout').length;
     const srv = await startServerHarness({ usePgShim: true, nodeEnv: 'production' });
     try {
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
@@ -281,9 +407,25 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
       const histRes = await srv.request('/api/station/ dodo4 /history');
       assert.equal(histRes.status, 200);
       assert.equal(histRes.json().history.length, 1);
+
+      const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
+        method: 'POST',
+        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        body: { saleDate: '2026-12-01' },
+      });
+      assert.equal(dispatchRes.status, 200);
+      const dispatchJson = dispatchRes.json();
+      assert.equal(dispatchJson.whatsapp?.ok, true);
+      assert.equal(dispatchJson.email?.ok, true);
+      const transports = await srv.getCapturedTransports();
+      assert.ok(transports.whatsapp.length >= 1);
+      assert.ok(transports.emails.length >= 1);
     } finally {
       await srv.stop();
     }
+    const afterResources: string[] = (process as any).getActiveResourcesInfo?.() || [];
+    const afterTimeouts = afterResources.filter((r) => r === 'Timeout').length;
+    assert.ok(afterTimeouts <= beforeTimeouts, `Expected no leaked Timeout handles (before=${beforeTimeouts}, after=${afterTimeouts})`);
   });
 
   it('Baseline UI & engine contracts: 19-tab Navigation SSR, VALID_INDIAN_STATES, email 9-bullet & WA word caps', () => {

@@ -37,6 +37,7 @@ import { VALID_INDIAN_STATES, normalizeStateCode } from '../../src/engine/analyt
 import { buildExecutiveEmail } from '../../src/engine/emailReport.js';
 import {
   buildExecutiveWhatsAppMessage,
+  buildTmGamificationWhatsAppDigest,
   buildTmPersonalizedWhatsAppBrief,
   countMessageWords,
 } from '../../src/engine/whatsappBriefing.js';
@@ -782,9 +783,16 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
         buildStationRecord({ erp_code: 'D1', type: 'DODO', sale_qty: 1500, scheme: 0, scheme_as_per_ho: 0 }),
       ];
       const out = compute(stations, [], productConfig);
-      const allItems = [...(out.netContribution.topPositiveStations || []), ...(out.netContribution.topMarginDragStations || [])];
-      assert.ok(allItems.length > 0);
-      assert.ok(typeof out.netContribution.netContributionRs === 'number');
+      const byErp = new Map<string, any>();
+      for (const item of [...(out.netContribution.topPositiveStations || []), ...(out.netContribution.topMarginDragStations || [])]) {
+        byErp.set(item.erp_code, item);
+      }
+      assert.equal(byErp.size, 3);
+      const sumPerStation = [...byErp.values()].reduce((sum, item) => sum + Number(item.net_contribution_rs), 0);
+      assert.ok(
+        Math.abs(sumPerStation - out.netContribution.netContributionRs) < 0.01,
+        `Expected per-station sum ${sumPerStation} to reconcile with network total ${out.netContribution.netContributionRs}`,
+      );
     });
 
     it('F6-T1-3: detects Cash-in-Hand Risk when station shifts +45 pts from digital to 90% cash', async () => {
@@ -1180,13 +1188,13 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       const compute = pickExport<Function>(mod, ['computeTmGamification'], 'tmGamification');
       const tel = buildExecutiveTelemetryFixture();
       const out = compute({
-        currentTms: [{ ...tel.tm_summary[0], tm: 'Elango R', efficiency_pct: 108 }],
+        currentTms: [{ ...tel.tm_summary[0], tm: 'Elango R', total_sale_qty: 2160, daily_target: 2000, efficiency_pct: 108 }],
         previousDayTms: [],
         dailyTmHistory: [
-          { date: '2026-11-28', tm: 'Elango R', efficiency_pct: 102 },
-          { date: '2026-11-29', tm: 'Elango R', efficiency_pct: 105 },
-          { date: '2026-11-30', tm: 'Elango R', efficiency_pct: 101 },
-          { date: '2026-12-01', tm: 'Elango R', efficiency_pct: 108 },
+          { date: '2026-11-28', tm: 'Elango R', total_sale_qty: 2040, daily_target: 2000, efficiency_pct: 102 },
+          { date: '2026-11-29', tm: 'Elango R', total_sale_qty: 2100, daily_target: 2000, efficiency_pct: 105 },
+          { date: '2026-11-30', tm: 'Elango R', total_sale_qty: 2020, daily_target: 2000, efficiency_pct: 101 },
+          { date: '2026-12-01', tm: 'Elango R', total_sale_qty: 2160, daily_target: 2000, efficiency_pct: 108 },
         ],
         asOfDate: '2026-12-01',
       });
@@ -1289,31 +1297,49 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
           tms: tel.tm_summary,
           stations: tel.all_stations,
           date: '2026-12-04',
-          gamification: tel.tm_gamification,
+          tmGamification: tel.tm_gamification,
         }),
       );
       assert.match(html, /▲1/);
-      assert.match(html, /🔥/);
+      assert.match(html, /4d/);
+      assert.match(html, /lucide-flame|🔥/);
       assert.match(html, /1 Station Away/);
       assert.match(html, /TM of the Week/);
     });
 
     it('F11-T1-2: WhatsApp gamification briefing includes deltas, streaks, and trophies when enabled', async () => {
       const mod = await loadTargetModule('tmGamification');
-      const formatWa = pickExport<Function>(mod, ['formatTmGamificationWhatsAppLines', 'buildTmGamificationBriefLines'], 'tmGamification');
-      const text: string = formatWa({
+      const formatTrophies = pickExport<Function>(mod, ['formatTmTrophyLines'], 'tmGamification');
+      const gam = {
         asOfDate: '2026-12-04',
         previousDate: '2026-12-03',
-        trophyPeriodLabel: 'Friday Weekly Trophies',
+        trophyPeriodLabel: 'Friday Trophy Awards (2026-12-04)',
         entries: [{
           tm: 'Elango R', primaryState: 'TN', rank: 1, previousRank: 2, rankDelta: 1, rankDeltaLabel: '▲1',
           streakDays: 3, streakLabel: '🔥 3d', nextRankTm: null, nextRankGapLitres: null, nextRankGapStations: null, nextRankGapLabel: null,
           mtdPct: 105, digitalPct: 64, totalSaleQty: 2200, dailyTarget: 2000,
         }],
-        trophies: [{ award: 'TM of the Week', tm: 'Elango R', state: 'TN', metricLabel: 'Target', metricValue: '110%', summaryLine: 'TM of the Week: Elango R (110%)' }],
-      });
-      assert.match(text, /Elango R/);
-      assert.match(text, /TM of the Week/);
+        trophies: [{ award: 'TM of the Week', tm: 'Elango R', state: 'TN', metricLabel: 'Target', metricValue: '110%', summaryLine: 'TM of the Week: Elango R (TN) — 110%' }],
+      };
+      const trophyLines: string[] = formatTrophies(gam);
+      assert.ok(trophyLines.length >= 1);
+      assert.match(trophyLines[0], /TM of the Week: Elango R/);
+
+      const tel = buildExecutiveTelemetryFixture({ date: '2026-12-04', overrides: { tm_gamification: gam as any } });
+      const execWa = buildExecutiveWhatsAppMessage({ ...tel, tm_summary: [], all_stations: [] });
+      assert.match(execWa, /Elango R/);
+      assert.match(execWa, /▲1/);
+      assert.match(execWa, /🔥 3d/);
+
+      const tmWa = buildTmPersonalizedWhatsAppBrief('Elango R', tel.all_stations, '2026-12-04', 'Dec 2026', gam.entries[0] as any);
+      assert.match(tmWa, /#1/);
+      assert.match(tmWa, /▲1/);
+      assert.match(tmWa, /🔥 3d/);
+
+      const digestWa = buildTmGamificationWhatsAppDigest(gam as any);
+      assert.match(digestWa, /TM of the Week/);
+      assert.match(digestWa, /Elango R/);
+      assert.match(digestWa, /▲1/);
     });
 
     it('F11-T1-3: buildExecutiveEmail surfaces R4 gamification summary and R3 2 <reason> field notes', async () => {
@@ -1426,36 +1452,84 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
         priorRows: [
           { erp_code: 'JUMP1', sale_qty: 2000, scheme: 100 },
         ],
-        tmTargets: { 'Ravi Salvi': { mtd_pct: 102, prior_mtd_pct: 94 } },
+        mtdByErp: { JUMP1: 31620 },
+        tmTargets: { 'Ravi Salvi': 31000 },
       });
       assert.ok(verdict.schemeJumps.some((j: any) => j.erp_code === 'JUMP1'));
-      assert.ok(verdict.tmMtdMilestones.some((m: any) => m.tm === 'Ravi Salvi'));
+      const raviMs = verdict.tmMtdMilestones.find((m: any) => m.tm === 'Ravi Salvi');
+      assert.ok(raviMs, 'Expected Ravi Salvi MTD milestone');
+      assert.equal(raviMs.milestone_pct, 100);
+      assert.equal(raviMs.mtd_pct, 102);
     });
 
-    it('F12-T1-4: SalesUploadModal renders Instant Ingestion Verdict & "Dispatch Alerts Now" CTA when verdict is present', async () => {
-      await loadTargetModule('ingestionVerdict');
+    it('F12-T1-4: SalesUploadModal & verdict dispatch contract handles preview -> ingest -> Dispatch Alerts Now payload', async () => {
+      const verdictMod = await loadTargetModule('ingestionVerdict');
+      const formatWa = pickExport<Function>(verdictMod, ['formatIngestionVerdictWhatsApp'], 'ingestionVerdict');
+      const formatHtml = pickExport<Function>(verdictMod, ['formatIngestionVerdictEmailHtml'], 'ingestionVerdict');
       const modalMod = await loadTargetModule('SalesUploadModal');
       const Modal = requireExport<React.ComponentType<any>>(modalMod, 'SalesUploadModal', 'SalesUploadModal');
-      const verdict = {
-        saleDate: '2026-12-02',
-        elapsedMs: 140,
-        insertedRows: 7,
-        totalLitres: 12600,
-        day1ZeroSaleStations: [{ erp_code: 'Z_DAY1', alds_name: 'New Zero', state: 'TN', tm: 'Elango R', prior_sale_qty: 1200 }],
-        schemeJumps: [],
-        tmMtdMilestones: [],
-        alerts: [{ type: 'day1_zero_sale', severity: 'critical', title: 'Day-1 Zero Sale', detail: 'Z_DAY1 dropped to 0 L', erp_code: 'Z_DAY1' }],
-      };
-      const html = renderToStaticMarkup(
-        React.createElement(Modal, {
-          isOpen: true,
-          onClose: () => {},
-          onUploadSuccess: () => {},
-          initialVerdict: verdict,
-        }),
+
+      const closedHtml = renderToStaticMarkup(
+        React.createElement(Modal, { isOpen: false, onClose: () => {}, onUploadSuccess: () => {} }),
       );
-      assert.match(html, /Dispatch Alerts Now/i);
-      assert.match(html, /Z_DAY1|12,600|12600/);
+      assert.equal(closedHtml, '');
+
+      const openHtml = renderToStaticMarkup(
+        React.createElement(Modal, { isOpen: true, onClose: () => {}, onUploadSuccess: () => {} }),
+      );
+      assert.match(openHtml, /In-App Daily Sales Workbook Uploader/i);
+      assert.match(openHtml, /Commit to PostgreSQL/i);
+
+      const srv = await getSharedServer();
+      const d1Buf = await buildDailySalesWorkbookBuffer('day1');
+      await srv.request('/api/sales/ingest', {
+        method: 'POST',
+        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
+      });
+
+      const d2Buf = await buildDailySalesWorkbookBuffer('day2');
+      const previewRes = await srv.request('/api/sales/preview', {
+        method: 'POST',
+        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
+      });
+      assert.equal(previewRes.status, 200);
+      assert.equal(previewRes.json().valid, true);
+
+      const ingestRes = await srv.request('/api/sales/ingest', {
+        method: 'POST',
+        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
+      });
+      assert.equal(ingestRes.status, 200);
+      const verdict = ingestRes.json().verdict;
+      assert.ok(verdict && verdict.elapsedMs < 5000);
+      assert.equal(verdict.saleDate, '2026-12-02');
+      assert.ok(verdict.schemeJumps.some((j: any) => j.erp_code === 'JUMP1'));
+
+      const waVerdictText: string = formatWa(verdict);
+      const emailVerdictHtml: string = formatHtml(verdict);
+      assert.match(waVerdictText, /2026-12-02/);
+      assert.match(emailVerdictHtml, /Instant Sales Upload Verdict/i);
+
+      // Exact payload dispatched by SalesUploadModal's "Dispatch Alerts Now" CTA
+      const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
+        method: 'POST',
+        headers: {
+          'x-go-gas-email-request': 'authorized-client',
+          'x-go-gas-whatsapp-request': 'authorized-client',
+        },
+        body: { saleDate: verdict.saleDate, verdict },
+      });
+      assert.equal(dispatchRes.status, 200);
+      const dispatchPayload = dispatchRes.json();
+      assert.equal(dispatchPayload.whatsapp?.ok, true);
+      assert.equal(dispatchPayload.email?.ok, true);
+      const transports = await srv.getCapturedTransports();
+      assert.ok(transports.whatsapp.length >= 1);
+      assert.match(transports.whatsapp[0].message, /INSTANT UPLOAD VERDICT/i);
+      assert.ok(transports.emails.length >= 1);
     });
 
     it('F12-T1-5: POST /api/alerts/dispatch-now triggers both WhatsApp and Gmail dispatch paths', async () => {
@@ -1474,8 +1548,11 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       });
       assert.equal(dispatchRes.status, 200);
       const payload = dispatchRes.json();
-      assert.ok(payload.whatsapp);
-      assert.ok(payload.email);
+      assert.equal(payload.whatsapp?.ok, true, `Expected whatsapp.ok === true, got: ${JSON.stringify(payload.whatsapp)}`);
+      assert.equal(payload.email?.ok, true, `Expected email.ok === true, got: ${JSON.stringify(payload.email)}`);
+      const transports = await srv.getCapturedTransports();
+      assert.ok(transports.whatsapp.length >= 1, 'Expected >= 1 captured WhatsApp gateway call');
+      assert.ok(transports.emails.length >= 1, 'Expected >= 1 captured email');
     });
   });
 

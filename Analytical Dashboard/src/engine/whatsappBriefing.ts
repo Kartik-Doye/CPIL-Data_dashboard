@@ -7,6 +7,15 @@ import type {
 } from '../types.js';
 import { classifyZeroSaleReason } from './formatting.js';
 
+function isFridayOrMondayDate(dateStr?: string | null): boolean {
+  const normalized = (dateStr || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return false;
+  const dt = new Date(`${normalized}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return false;
+  const dow = dt.getUTCDay();
+  return dow === 5 || dow === 1;
+}
+
 type WhatsAppSalesTelemetry = Pick<
   ExecutiveTelemetry,
   | 'date'
@@ -177,7 +186,10 @@ export function buildExecutiveWhatsAppMessage(telemetry: WhatsAppSalesTelemetry)
     const climber = [...telemetry.tm_gamification.entries]
       .filter((e) => (e.rankDelta ?? 0) > 0)
       .sort((a, b) => (b.rankDelta ?? 0) - (a.rankDelta ?? 0))[0];
-    const tmOfWeek = telemetry.tm_gamification.trophies.find((t) => t.award === 'TM of the Week');
+    const isTrophyAwardDay = isFridayOrMondayDate(telemetry.tm_gamification.asOfDate);
+    const tmOfWeek = isTrophyAwardDay
+      ? telemetry.tm_gamification.trophies.find((t) => t.award === 'TM of the Week')
+      : undefined;
     const parts = [
       `#1 ${leader.tm} (${leader.primaryState}, ${leader.rankDeltaLabel}${leader.streakDays > 0 ? `, ${leader.streakLabel}` : ''})`,
     ];
@@ -190,7 +202,7 @@ export function buildExecutiveWhatsAppMessage(telemetry: WhatsAppSalesTelemetry)
     tmPulseLine = `🏅 *TM Pulse:* ${parts.join(' | ')}`;
   }
 
-  return [
+  const fullMessage = [
     `🙏 *GO GAS EXECUTIVE BRIEF | ${dateLabel}*`,
     ...(staleWarningLine ? [staleWarningLine] : []),
     `Respected Leadership, sharing today's analytical summary:`,
@@ -202,16 +214,72 @@ export function buildExecutiveWhatsAppMessage(telemetry: WhatsAppSalesTelemetry)
     ...(tmPulseLine ? [tmPulseLine] : []),
     `Kindly review for action. Warm regards, *GO Gas Analytics Desk*`,
   ].join('\n');
+
+  if (!telemetry.tm_gamification || countMessageWords(fullMessage) <= 100) {
+    return fullMessage;
+  }
+
+  // Word-budget trim when tm_gamification is attached and combined optional sections exceed 100 words
+  const compactStaleLine = telemetry.data_freshness?.is_stale
+    ? `⚠️ *Stale:* ${dateLabel} (${telemetry.data_freshness.lag_days}d lag)`
+    : null;
+  const compactTargetLine =
+    tmsBelowTarget.length > 0 || stationsBelowTarget.length > 0
+      ? `🎯 *Targets:* ${tmsBelowTarget.length} TMs, ${stationsBelowTarget.length} stns below${decliningStations3m.length > 0 ? ` | 3M↓: ${decliningStations3m.length}` : ''}`
+      : null;
+  const compactForecast = forecast
+    ? `${wholeNumberFormat(forecast.predicted_qty)} L${forecast7dTotal > 0 ? ` (${formatStationLitres(forecast7dTotal)} 7d)` : ''}`
+    : 'Unavailable';
+
+  const leader = telemetry.tm_gamification.entries[0];
+  const compactPulse = leader
+    ? `🏅 *TM Pulse:* #1 ${leader.tm} (${leader.primaryState}, ${leader.rankDeltaLabel}${leader.streakDays > 0 ? `, ${leader.streakLabel}` : ''})`
+    : tmPulseLine;
+
+  const compactCandidates: string[][] = [
+    [
+      `🙏 *GO GAS EXECUTIVE BRIEF | ${dateLabel}*`,
+      ...(compactStaleLine ? [compactStaleLine] : []),
+      `📊 *Sales:* ${wholeNumberFormat(telemetry.total_sale_qty)} L (${salesChange}) | *Coll:* ₹${wholeNumberFormat(telemetry.total_collection)}${effectiveDiscount > 0 ? ` | *Disc:* ₹${wholeNumberFormat(effectiveDiscount)}` : ''}`,
+      `💳 *Mix:* Dig ${paytmShare} | Cash ${cashShare}`,
+      `📈 *Active:* ${telemetry.stations_with_sale}/${telemetry.stations_total} | *Fcst (${forecastDate}):* ${compactForecast}`,
+      ...(compactTargetLine ? [compactTargetLine] : []),
+      `🚨 *Dry-Out:* ${dryOutText} | *Zero:* ${telemetry.zero_sale_count} | 🏆 *Top:* ${topText}`,
+      ...(tmPulseLine ? [tmPulseLine] : []),
+      `Warm regards, *GO Gas Analytics*`,
+    ],
+    [
+      `🙏 *GO GAS BRIEF | ${dateLabel}*`,
+      ...(compactStaleLine ? [compactStaleLine] : []),
+      `📊 *Sales:* ${wholeNumberFormat(telemetry.total_sale_qty)} L (${salesChange}) | *Coll:* ₹${wholeNumberFormat(telemetry.total_collection)}`,
+      `💳 *Mix:* Dig ${paytmShare} | Cash ${cashShare} | *Active:* ${telemetry.stations_with_sale}/${telemetry.stations_total}`,
+      `📈 *Fcst (${forecastDate}):* ${forecast ? `${wholeNumberFormat(forecast.predicted_qty)} L` : 'N/A'}${compactTargetLine ? ` | ${compactTargetLine}` : ''}`,
+      `🚨 *Dry-Out:* ${dryOutText} | *Zero:* ${telemetry.zero_sale_count} | 🏆 *Top:* ${topText}`,
+      ...(compactPulse ? [compactPulse] : []),
+      `Warm regards, *GO Gas Analytics*`,
+    ],
+  ];
+
+  for (const candidate of compactCandidates) {
+    const rendered = candidate.join('\n');
+    if (countMessageWords(rendered) <= 100) {
+      return rendered;
+    }
+  }
+  return compactCandidates[compactCandidates.length - 1].join('\n');
 }
 
 export function buildTmGamificationWhatsAppDigest(gamification: TmGamificationData): string {
   const dateLabel = shortDateFormat(gamification.asOfDate);
+  const isTrophyAwardDay = isFridayOrMondayDate(gamification.asOfDate);
   const lines: string[] = [
-    `🏆 *GO GAS TM GAMIFICATION & TROPHIES | ${dateLabel}*`,
+    isTrophyAwardDay
+      ? `🏆 *GO GAS TM GAMIFICATION & TROPHIES | ${dateLabel}*`
+      : `🏅 *GO GAS LIVE TM GAMIFICATION | ${dateLabel}*`,
     `_${gamification.trophyPeriodLabel}_`,
   ];
 
-  if (gamification.trophies.length > 0) {
+  if (isTrophyAwardDay && gamification.trophies.length > 0) {
     for (const trophy of gamification.trophies) {
       lines.push(`🎖️ *${trophy.award}:* ${trophy.tm}${trophy.state ? ` (${trophy.state})` : ''} — ${trophy.metricValue}`);
     }
@@ -302,16 +370,30 @@ export function buildTmPersonalizedWhatsAppBrief(
   ];
 
   let message = lines.join('\n');
-  if (gamificationEntry && countMessageWords(message) > 100) {
-    const compactLines = [
-      `🙏 *GO GAS BRIEF — TM ${tmName} (${dateLabel})*`,
-      `🎯 *Target:* ${wholeNumberFormat(totalSale)}/${wholeNumberFormat(dailyTgt)} L (*${achievePct}%*) | *MTD:* ${mtdPct}% (Req: *${wholeNumberFormat(askingRate)} L/d*)`,
-      `🏅 *Rank:* #${gamificationEntry.rank} (${gamificationEntry.rankDeltaLabel}${gamificationEntry.streakDays > 0 ? `, ${gamificationEntry.streakLabel}` : ''})${gamificationEntry.nextRankGapLitres ? ` | ${gamificationEntry.nextRankGapStations ?? 1} Stn Away (+${wholeNumberFormat(gamificationEntry.nextRankGapLitres)} L)` : ''}`,
-      `📈 *Proj:* Next-Day ~*${wholeNumberFormat(nextDayProj)} L* | EOM *${eomPct}%* | 💳 Dig *${digPct}%* / Cash *${cashPct}%*`,
-      `⚠️ *Focus:* ${focusSummary}`,
-      `Warm regards, *GO Gas Analytics*`,
-    ];
-    message = compactLines.join('\n');
+  if (countMessageWords(message) > 100) {
+    const compactRankLine = gamificationEntry
+      ? `🏅 *Rank:* #${gamificationEntry.rank} (${gamificationEntry.rankDeltaLabel}${gamificationEntry.streakDays > 0 ? `, ${gamificationEntry.streakLabel}` : ''})${gamificationEntry.nextRankGapLitres ? ` | ${gamificationEntry.nextRankGapStations ?? 1} Stn Away (+${wholeNumberFormat(gamificationEntry.nextRankGapLitres)} L)` : ''}`
+      : null;
+
+    const buildCompactMessage = (focusText: string) =>
+      [
+        `🙏 *GO GAS BRIEF — TM ${tmName} (${dateLabel})*`,
+        `🎯 *Target:* ${wholeNumberFormat(totalSale)}/${wholeNumberFormat(dailyTgt)} L (*${achievePct}%*) | *MTD:* ${mtdPct}% (Req: *${wholeNumberFormat(askingRate)} L/d*)`,
+        ...(compactRankLine ? [compactRankLine] : []),
+        `📈 *Proj:* Next-Day ~*${wholeNumberFormat(nextDayProj)} L* | EOM *${eomPct}%* | 💳 Dig *${digPct}%* / Cash *${cashPct}%*`,
+        `⚠️ *Focus:* ${focusText}`,
+        `Warm regards, *GO Gas Analytics*`,
+      ].join('\n');
+
+    message = buildCompactMessage(focusSummary);
+    if (countMessageWords(message) > 100 && belowTargetStns.length > 0) {
+      const oneLagging = belowTargetStns
+        .slice(0, 1)
+        .map((s) => `${s.alds_name}: ${wholeNumberFormat(s.sale_qty)}/${wholeNumberFormat(s.daily_target || 0)} L`)
+        .join('');
+      const ultraCompactFocus = `${belowTargetStns.length}/${tmStations.length} below tgt (${oneLagging}).`;
+      message = buildCompactMessage(ultraCompactFocus);
+    }
   }
   return message;
 }

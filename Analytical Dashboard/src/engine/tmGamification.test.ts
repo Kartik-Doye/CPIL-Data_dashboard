@@ -7,6 +7,7 @@ import {
   formatTmTrophyLines,
   isFridayOrMonday,
   loadTmRankSnapshotsHistory,
+  mergeTmHistoryWithDerivedTargets,
   persistTmRankSnapshots,
 } from './tmGamification.js';
 
@@ -235,4 +236,88 @@ test('persistTmRankSnapshots and loadTmRankSnapshotsHistory fall back gracefully
   assert.equal(history[0].state, 'TN');
   assert.equal(history[0].date, '2026-11-27');
   assert.equal(history[0].total_sale_qty, 12000);
+});
+
+test('mergeTmHistoryWithDerivedTargets enriches untargeted sale_tracker fallback points without diluting efficiency, deltas, or streaks', () => {
+  // Simulate sale_tracker fallback returning daily_target: 0, efficiency_pct: 0 for prior days
+  const fallbackSnapshots = [
+    { date: '2026-11-25', tm: 'Small HighEff', state: 'KA', total_sale_qty: 2400, daily_target: 0, efficiency_pct: 0, digital_pct: 50 },
+    { date: '2026-11-26', tm: 'Small HighEff', state: 'KA', total_sale_qty: 2400, daily_target: 0, efficiency_pct: 0, digital_pct: 50 },
+    { date: '2026-11-26', tm: 'Big LowEff', state: 'MH', total_sale_qty: 8000, daily_target: 0, efficiency_pct: 0, digital_pct: 40 },
+    // Untargeted older day T-3 with no derived point
+    { date: '2026-11-24', tm: 'Small HighEff', state: 'KA', total_sale_qty: 2300, daily_target: 0, efficiency_pct: 0, digital_pct: 48 },
+    // Genuine persisted snapshot with daily_target > 0 should be preserved
+    { date: '2026-11-25', tm: 'Big LowEff', state: 'MH', total_sale_qty: 9000, daily_target: 10000, efficiency_pct: 90, digital_pct: 42 },
+  ];
+
+  const derivedPoints = [
+    { date: '2026-11-25', tm: 'Small HighEff', state: 'KA', total_sale_qty: 2400, daily_target: 2000, efficiency_pct: 120, digital_pct: 52 },
+    { date: '2026-11-26', tm: 'Small HighEff', state: 'KA', total_sale_qty: 2400, daily_target: 2000, efficiency_pct: 120, digital_pct: 52 },
+    { date: '2026-11-26', tm: 'Big LowEff', state: 'MH', total_sale_qty: 8000, daily_target: 10000, efficiency_pct: 80, digital_pct: 40 },
+    // Attempt to overwrite genuine persisted snapshot for 2026-11-25 Big LowEff should NOT overwrite
+    { date: '2026-11-25', tm: 'Big LowEff', state: 'MH', total_sale_qty: 9999, daily_target: 5000, efficiency_pct: 200, digital_pct: 10 },
+  ];
+
+  const merged = mergeTmHistoryWithDerivedTargets(fallbackSnapshots, derivedPoints);
+
+  const smallNov26 = merged.find((p) => p.date === '2026-11-26' && p.tm === 'Small HighEff');
+  assert.ok(smallNov26);
+  assert.equal(smallNov26.daily_target, 2000);
+  assert.equal(smallNov26.efficiency_pct, 120);
+
+  const bigNov25 = merged.find((p) => p.date === '2026-11-25' && p.tm === 'Big LowEff');
+  assert.ok(bigNov25);
+  assert.equal(bigNov25.daily_target, 10000);
+  assert.equal(bigNov25.efficiency_pct, 90);
+
+  const currentTms: TMSummary[] = [
+    makeTm({ tm: 'Small HighEff', total_sale_qty: 2400, daily_target: 2000, efficiency_pct: 120, mtd_achievement_pct: 120, digital_pct: 55 }),
+    makeTm({ tm: 'Big LowEff', total_sale_qty: 8000, daily_target: 10000, efficiency_pct: 80, mtd_achievement_pct: 80, digital_pct: 40 }),
+  ];
+
+  // 2026-11-27 is Friday
+  const gamification = computeTmGamification({
+    currentTms,
+    dailyTmHistory: merged,
+    asOfDate: '2026-11-27',
+    previousDate: '2026-11-26',
+  });
+
+  const smallEntry = gamification.entries.find((e) => e.tm === 'Small HighEff')!;
+  const bigEntry = gamification.entries.find((e) => e.tm === 'Big LowEff')!;
+
+  // Small HighEff was #1 yesterday too (120% vs 80%), NOT #2 -> rankDelta = 0 ('—') and 3-day streak (27, 26, 25)
+  assert.equal(smallEntry.rank, 1);
+  assert.equal(smallEntry.previousRank, 1);
+  assert.equal(smallEntry.rankDelta, 0);
+  assert.equal(smallEntry.rankDeltaLabel, '—');
+  assert.equal(smallEntry.streakDays, 3);
+  assert.equal(bigEntry.previousRank, 2);
+  assert.equal(bigEntry.rankDelta, 0);
+
+  // Untargeted 2026-11-24 (0/0) must NOT dilute Small HighEff's 120% average in TM of the Week
+  const tmOfWeek = gamification.trophies.find((t) => t.award === 'TM of the Week')!;
+  assert.equal(tmOfWeek.tm, 'Small HighEff');
+  assert.equal(tmOfWeek.metricValue, '120%');
+});
+
+test('formatTmTrophyLines gates official trophy lines strictly to Friday/Monday while computeTmGamification keeps preview trophies', () => {
+  const wedResult = computeTmGamification({
+    currentTms: [
+      makeTm({ tm: 'Praveen Kumar', total_sale_qty: 5500, daily_target: 5000, efficiency_pct: 110 }),
+    ],
+    asOfDate: '2026-11-25', // Wednesday
+  });
+  assert.equal(wedResult.trophies.length, 3);
+  assert.match(wedResult.trophyPeriodLabel, /Weekly Trophy Race/);
+  assert.deepEqual(formatTmTrophyLines(wedResult), []);
+
+  const monResult = computeTmGamification({
+    currentTms: [
+      makeTm({ tm: 'Praveen Kumar', total_sale_qty: 5500, daily_target: 5000, efficiency_pct: 110 }),
+    ],
+    asOfDate: '2026-11-30', // Monday
+  });
+  assert.match(monResult.trophyPeriodLabel, /Monday Trophy Awards/);
+  assert.equal(formatTmTrophyLines(monResult).length, 3);
 });

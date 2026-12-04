@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   TrendingUp,
   TrendingDown,
@@ -10,6 +10,8 @@ import {
   ChevronRight,
   Activity,
   Truck,
+  Wallet,
+  AlertCircle,
 } from 'lucide-react';
 import { ExecutiveTelemetry, StationRecord } from '../types';
 import { TopPerformersTrendChart } from './TopPerformersTrendChart';
@@ -18,6 +20,7 @@ import { CriticalBurnPredictionAlert } from './CriticalBurnPredictionAlert';
 import { ChronicZeroSaleMatrix } from './ChronicZeroSaleMatrix';
 import { SmartAnomalyDetectionCard } from './SmartAnomalyDetectionCard';
 import { fmtQty, fmtCurrency, fmtLakhs, fmtCrores } from '../engine/formatting';
+import { computeNetContributionAndCashRisk } from '../engine/unitEconomics';
 import productConfig from '../../../product-config.json';
 
 interface MasterDashboardProps {
@@ -109,6 +112,34 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   const points = coordList.map((c) => `${c.x},${c.y}`).join(' ');
   const hoveredPoint = hoveredHistoryIdx !== null ? coordList[hoveredHistoryIdx] : null;
 
+  const isFilteredView =
+    Array.isArray(data.all_stations) && filteredStations.length !== data.all_stations.length;
+  const computedEconomics = useMemo(() => {
+    if (!isFilteredView && data.net_contribution && data.cash_risk) {
+      return {
+        netContribution: data.net_contribution,
+        cashRisk: data.cash_risk,
+      };
+    }
+    return computeNetContributionAndCashRisk(filteredStations, [], productConfig.analytics);
+  }, [isFilteredView, data.net_contribution, data.cash_risk, filteredStations]);
+
+  const netContrib = computedEconomics.netContribution;
+  const cashRisk = computedEconomics.cashRisk;
+  const stationByErpMap = useMemo(() => {
+    const m = new Map<string, StationRecord>();
+    for (const s of filteredStations) {
+      m.set(s.erp_code.trim().toUpperCase(), s);
+    }
+    return m;
+  }, [filteredStations]);
+  const combinedMissingFlags = [
+    ...(netContrib?.missing_data_flags || []),
+    ...(cashRisk?.missing_data_flags || []),
+  ];
+  const networkMissingFlags = combinedMissingFlags.filter((f) => f.scope === 'network');
+  const stationMissingFlagsCount = combinedMissingFlags.filter((f) => f.scope === 'station').length;
+
   return (
     <div className={`space-y-${isCompact ? '4' : '6'}`}>
       {/* KPI Cards Row */}
@@ -196,6 +227,147 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* R2: Net Contribution ₹ & Cash-in-Hand Risk Summary Cards + Explicit Missing Data Disclosure */}
+      {(netContrib || cashRisk) && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Net Contribution ₹ Card */}
+            {netContrib && (
+              <div className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xs ${isCompact ? 'p-4' : 'p-5'}`}>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                      Net Contribution ₹ (Unit Economics)
+                    </span>
+                    <div className="mt-1 flex items-baseline gap-2">
+                      <span className="text-2xl font-bold font-mono text-slate-900 dark:text-white">
+                        {netContrib.netContributionRs !== null
+                          ? fmtCurrency(netContrib.netContributionRs)
+                          : 'Unavailable'}
+                      </span>
+                      {netContrib.netContributionPerLitre !== null && (
+                        <span className="text-xs font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                          (₹{netContrib.netContributionPerLitre.toFixed(2)}/L)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                    {netContrib.marginBasis === 'operating_model_proxy'
+                      ? 'Operating Model Proxy'
+                      : 'Proxy Unavailable'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px]">
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400 block">Gross Margin</span>
+                    <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                      {netContrib.grossMarginRs !== null ? fmtCurrency(netContrib.grossMarginRs) : 'N/A'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400 block">Scheme Drag</span>
+                    <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">
+                      −{fmtCurrency(netContrib.totalSchemeDiscountRs)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400 block">Diff Adj.</span>
+                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                      {fmtCurrency(netContrib.totalDiffRs)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400 block">Free Sale Cost</span>
+                    <span className="font-mono font-semibold text-rose-600 dark:text-rose-400">
+                      −{fmtCurrency(netContrib.totalFreeSaleRs)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Cash-in-Hand Risk Card */}
+            {cashRisk && (
+              <div className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xs ${isCompact ? 'p-4' : 'p-5'}`}>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
+                      <Wallet className="w-3.5 h-3.5" />
+                      <span>Cash-in-Hand Risk &amp; Digital Shift</span>
+                    </span>
+                    <div className="mt-1 flex items-baseline gap-2">
+                      <span className="text-2xl font-bold font-mono text-slate-900 dark:text-white">
+                        {fmtCurrency(cashRisk.totalCashExposureRs)}
+                      </span>
+                      <span className="text-xs font-mono text-amber-600 dark:text-amber-400 font-semibold">
+                        ({cashRisk.networkCashPct.toFixed(1)}% Cash / {cashRisk.networkDigitalPct.toFixed(1)}% Digital)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                    <span className="px-2 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-bold">
+                      {cashRisk.highRiskStationCount} High Risk
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-bold">
+                      {cashRisk.digitalToCashShiftCount} Cash Shifts
+                    </span>
+                  </div>
+                </div>
+
+                {cashRisk.flaggedStations.length > 0 ? (
+                  <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-1.5">
+                    {cashRisk.flaggedStations.slice(0, 3).map((fs) => {
+                      const matched = stationByErpMap.get(fs.erp_code.trim().toUpperCase());
+                      return (
+                        <button
+                          key={fs.erp_code}
+                          type="button"
+                          onClick={() => matched && onSelectStation?.(matched)}
+                          className={`text-[11px] px-2.5 py-1 rounded-lg border font-medium transition-colors cursor-pointer ${
+                            fs.risk_level === 'High'
+                              ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-800 hover:bg-rose-100'
+                              : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800 hover:bg-amber-100'
+                          }`}
+                        >
+                          <span className="font-bold">{fs.alds_name}</span>{' '}
+                          <span className="font-mono">
+                            ({fs.cash_pct.toFixed(0)}% Cash • {fmtCurrency(fs.net_cash_collection)})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-emerald-700 dark:text-emerald-400">
+                    No high-risk cash spikes or collection mismatches flagged in current view.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {combinedMissingFlags.length > 0 && (
+            <div className="rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/60 px-4 py-2.5 text-[11px] text-amber-900 dark:text-amber-200 flex flex-col gap-1">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>
+                  Data Grounding Disclosure ({networkMissingFlags.length} network, {stationMissingFlagsCount} station-level gaps — missing inputs are never fabricated):
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10.5px] text-amber-800 dark:text-amber-300/90 pl-5">
+                {networkMissingFlags.map((flag, i) => (
+                  <span key={`${flag.field}-${i}`}>
+                    <code className="font-mono font-bold">{flag.field}</code>: {flag.reason}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Proactive 48-Hour Low Inventory Burn Prediction Alert System */}
       <CriticalBurnPredictionAlert

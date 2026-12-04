@@ -78,6 +78,16 @@ export function buildIngestionVerdict(input: BuildIngestionVerdictInput): Ingest
     mtdLookup.set(erp.trim().toUpperCase(), Number(val) || 0);
   }
 
+  // Normalize tmTargets lookup case-insensitively & trimmed
+  const tmTargetLookup = new Map<string, number>();
+  for (const [tmKey, val] of Object.entries(tmTargets)) {
+    const cleanKey = tmKey.trim().toLowerCase();
+    const numVal = Number(val) || 0;
+    if (cleanKey && numVal > 0) {
+      tmTargetLookup.set(cleanKey, numVal);
+    }
+  }
+
   // Index prior day rows by normalized ERP code
   const priorByErp = new Map<string, PriorSaleRowForVerdict>();
   for (const pr of priorRows) {
@@ -142,7 +152,8 @@ export function buildIngestionVerdict(input: BuildIngestionVerdictInput): Ingest
     }
 
     if (tmName !== 'No TM') {
-      let agg = tmAgg.get(tmName);
+      const tmKey = tmName.trim().toLowerCase();
+      let agg = tmAgg.get(tmKey);
       if (!agg) {
         agg = {
           tm: tmName,
@@ -151,7 +162,7 @@ export function buildIngestionVerdict(input: BuildIngestionVerdictInput): Ingest
           fallbackMonthlyTarget: 0,
           priorMtdLitres: 0,
         };
-        tmAgg.set(tmName, agg);
+        tmAgg.set(tmKey, agg);
       }
       agg.stateCounts.set(state, (agg.stateCounts.get(state) ?? 0) + 1);
       const erpMtd = mtdLookup.has(erpKey) ? mtdLookup.get(erpKey)! : saleQty;
@@ -170,9 +181,8 @@ export function buildIngestionVerdict(input: BuildIngestionVerdictInput): Ingest
   const newlyCrossedTms = new Set<string>();
 
   for (const agg of tmAgg.values()) {
-    const monthlyTarget =
-      (tmTargets[agg.tm] && tmTargets[agg.tm] > 0 ? tmTargets[agg.tm] : 0) ||
-      agg.fallbackMonthlyTarget;
+    const explicitTarget = tmTargetLookup.get(agg.tm.trim().toLowerCase()) ?? 0;
+    const monthlyTarget = explicitTarget > 0 ? explicitTarget : agg.fallbackMonthlyTarget;
     if (monthlyTarget <= 0) continue;
 
     const mtdPct = Number(((agg.mtdLitres / monthlyTarget) * 100).toFixed(1));

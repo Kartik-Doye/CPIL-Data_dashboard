@@ -160,8 +160,127 @@ function normalizeDateStr(v: unknown): string | null {
   return s.slice(0, 10);
 }
 
+const PG_TYPE_CAST_RE = /::(?:double\s+precision|character\s+varying|[a-zA-Z0-9_]+)(?:\s*\[\s*\])?/gi;
+
+const BOT_LOADER_NO_DELETE_TABLES = new Set([
+  'action_ledger',
+  'station_field_notes',
+  'whatsapp_inbound_log',
+  'tm_rank_snapshots',
+  'station_contact_mapping',
+]);
+
+function unwrapBalancedParens(input: string): string {
+  let s = input.trim();
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0;
+    let inQuote = false;
+    let wrapsWhole = true;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === "'" && s[i - 1] !== '\\') {
+        if (inQuote && s[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        inQuote = !inQuote;
+      } else if (!inQuote) {
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0 && i < s.length - 1) {
+            wrapsWhole = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!wrapsWhole || depth !== 0) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function splitTopLevelKeyword(input: string, keyword: 'AND' | 'OR'): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let depth = 0;
+  let inQuote = false;
+  const kwLen = keyword.length;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "'" && input[i - 1] !== '\\') {
+      if (inQuote && input[i + 1] === "'") {
+        current += "''";
+        i++;
+        continue;
+      }
+      inQuote = !inQuote;
+      current += ch;
+      continue;
+    }
+    if (!inQuote) {
+      if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0) {
+        const slice = input.slice(i, i + kwLen);
+        const prevChar = i > 0 ? input[i - 1] : ' ';
+        const nextChar = i + kwLen < input.length ? input[i + kwLen] : ' ';
+        if (
+          slice.toUpperCase() === keyword &&
+          /\s|\)/.test(prevChar) &&
+          /\s|\(/.test(nextChar)
+        ) {
+          if (current.trim()) parts.push(current.trim());
+          current = '';
+          i += kwLen - 1;
+          continue;
+        }
+      }
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+function sqlLikeToRegex(pattern: string, caseInsensitive: boolean): RegExp {
+  let out = '^';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '%') out += '.*';
+    else if (ch === '_') out += '.';
+    else out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  out += '$';
+  return new RegExp(out, caseInsensitive ? 'is' : 's');
+}
+
+function applyDateInterval(baseDateStr: string, sign: 1 | -1, mult: number, intervalSpec: string): string {
+  const m = intervalSpec.trim().match(/^(-?\d+)\s*(day|days|week|weeks|month|months|year|years)$/i);
+  if (!m) {
+    throw new PgShimError(`Unsupported INTERVAL in pgShim: ${intervalSpec}`, '0A000');
+  }
+  const amount = Number(m[1]) * mult * sign;
+  const unit = m[2].toLowerCase();
+  const d = new Date(`${baseDateStr}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) {
+    throw new PgShimError(`Invalid date in interval arithmetic: ${baseDateStr}`, '22007');
+  }
+  if (unit.startsWith('day')) {
+    d.setUTCDate(d.getUTCDate() + amount);
+  } else if (unit.startsWith('week')) {
+    d.setUTCDate(d.getUTCDate() + amount * 7);
+  } else if (unit.startsWith('month')) {
+    d.setUTCMonth(d.getUTCMonth() + amount);
+  } else if (unit.startsWith('year')) {
+    d.setUTCFullYear(d.getUTCFullYear() + amount);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
 function parseSqlLiteral(token: string, params: any[]): any {
-  const t = token.trim().replace(/::[a-zA-Z0-9_\[\]\s]+$/i, '').trim();
+  const t = unwrapBalancedParens(token).replace(PG_TYPE_CAST_RE, '').trim();
   const paramMatch = t.match(/^\$(\d+)$/);
   if (paramMatch) {
     return params[Number(paramMatch[1]) - 1];
@@ -179,6 +298,29 @@ function parseSqlLiteral(token: string, params: any[]): any {
   }
   if (/^-?\d+(?:\.\d+)?$/.test(t)) return Number(t);
   return t;
+}
+
+function evalSqlValueExpr(expr: string, params: any[]): any {
+  const clean = unwrapBalancedParens(expr);
+  // Check date +/- interval arithmetic: e.g. ($1::date - ($2::int * INTERVAL '1 day')) or $1::date - INTERVAL '7 days'
+  const intervalMatch = clean.match(
+    /^([\s\S]+?)\s*([-+])\s*(?:\(\s*([\s\S]+?)\s*\*\s*INTERVAL\s+'([^']+)'\s*\)|INTERVAL\s+'([^']+)')$/i,
+  );
+  if (intervalMatch) {
+    const baseRaw = evalSqlValueExpr(intervalMatch[1], params);
+    const baseDate = normalizeDateStr(baseRaw);
+    if (!baseDate) {
+      throw new PgShimError(`Invalid base date in interval expression: ${clean}`, '22007');
+    }
+    const sign: 1 | -1 = intervalMatch[2] === '-' ? -1 : 1;
+    const mult = intervalMatch[3] ? Number(evalSqlValueExpr(intervalMatch[3], params)) : 1;
+    if (!Number.isFinite(mult)) {
+      throw new PgShimError(`Invalid interval multiplier in expression: ${clean}`, '22023');
+    }
+    const intervalSpec = intervalMatch[4] || intervalMatch[5];
+    return applyDateInterval(baseDate, sign, mult, intervalSpec);
+  }
+  return parseSqlLiteral(clean, params);
 }
 
 function stripIdentifier(raw: string): string {
@@ -495,16 +637,13 @@ export class PgShimDatabase {
     if (role === 'bot_reader' && isWriteOp) {
       throw new PgShimError(`permission denied for role bot_reader on query: ${clean.slice(0, 60)}`, '42501');
     }
+    if (role === 'bot_loader' && /^(DROP|TRUNCATE|GRANT|REVOKE)\b/i.test(clean)) {
+      throw new PgShimError(`permission denied for role bot_loader on query: ${clean.slice(0, 60)}`, '42501');
+    }
 
-    // Idempotent DDL & DO $$ ... $$ support
+    // Validated idempotent DDL & DO $$ ... $$ support
     if (/^(CREATE|ALTER|GRANT|DO)\b/i.test(clean)) {
-      if (/^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:public\.)?([a-zA-Z0-9_]+)/i.test(clean)) {
-        const m = clean.match(/^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:public\.)?([a-zA-Z0-9_]+)/i);
-        if (m && !this.tables.has(m[1].toLowerCase())) {
-          this.tables.set(m[1].toLowerCase(), { rows: [], seq: 0 });
-        }
-      }
-      return { rows: [], rowCount: 0 };
+      return this.execDdl(clean) as PgQueryResult<T>;
     }
 
     // SELECT 1 / alive probes
@@ -522,7 +661,13 @@ export class PgShimDatabase {
       return { rows: [{ [alias]: this.hasTable(tbl) } as unknown as T], rowCount: 1 };
     }
 
-    // Server telemetry special queries
+    // Server telemetry & ingestion verdict special queries
+    if (upper.includes('FROM SALE_TRACKER') && upper.includes('SELECT MAX(SALE_DATE) FROM SALE_TRACKER WHERE SALE_DATE < $1')) {
+      return this.execVerdictPriorRows(params) as PgQueryResult<T>;
+    }
+    if (upper.includes('FROM SALE_TRACKER') && upper.includes("DATE_TRUNC('MONTH', $1::DATE)") && upper.includes('GROUP BY ERP_CODE')) {
+      return this.execVerdictMtdByErp(params) as PgQueryResult<T>;
+    }
     if (upper.includes('FROM SALE_TRACKER') && upper.includes('GROUP BY SALE_DATE') && upper.includes('NOMINAL_RSP')) {
       return this.execTelemetryHistoryRows() as PgQueryResult<T>;
     }
@@ -561,13 +706,119 @@ export class PgShimDatabase {
       return this.execUpdate(clean, params) as PgQueryResult<T>;
     }
     if (/^DELETE\s+FROM\b/i.test(clean)) {
-      return this.execDelete(clean, params) as PgQueryResult<T>;
+      return this.execDelete(clean, params, role) as PgQueryResult<T>;
     }
     if (/^SELECT\b/i.test(clean)) {
       return this.execSelect(clean, params) as PgQueryResult<T>;
     }
 
     throw new PgShimError(`Unsupported SQL in pgShim: ${clean.slice(0, 120)}`, '0A000');
+  }
+
+  private execDdl(clean: string): PgQueryResult {
+    // CREATE TABLE [IF NOT EXISTS] [public.]<name> ( <cols/constraints> )
+    if (/^CREATE\s+TABLE\b/i.test(clean)) {
+      const m = clean.match(
+        /^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."]+)\s*\(([\s\S]+)\)$/i,
+      );
+      if (!m) {
+        throw new PgShimError(`syntax error in CREATE TABLE: ${clean.slice(0, 100)}`, '42601');
+      }
+      const ifNotExists = Boolean(m[1]);
+      const tableName = stripIdentifier(m[2]);
+      if (!/^[a-z_][a-z0-9_]*$/i.test(tableName)) {
+        throw new PgShimError(`invalid table identifier in CREATE TABLE: ${tableName}`, '42601');
+      }
+      const defs = splitTopLevelCommas(m[3]);
+      if (defs.length === 0) {
+        throw new PgShimError('CREATE TABLE must define at least one column or constraint', '42601');
+      }
+      for (const def of defs) {
+        if (!def) {
+          throw new PgShimError('empty column definition in CREATE TABLE', '42601');
+        }
+        // Reject unquoted syntax garbage like @@@
+        const unquoted = def.replace(/'(?:''|[^'])*'/g, '');
+        if (/[@#$\\;]/.test(unquoted)) {
+          throw new PgShimError(`syntax error near "${def.slice(0, 40)}"`, '42601');
+        }
+        if (
+          !/^(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|[a-zA-Z_"][a-zA-Z0-9_"]*)\s+/i.test(def)
+        ) {
+          throw new PgShimError(`invalid column or constraint definition: ${def.slice(0, 40)}`, '42601');
+        }
+      }
+      if (!this.tables.has(tableName)) {
+        this.tables.set(tableName, { rows: [], seq: 0 });
+      } else if (!ifNotExists) {
+        throw new PgShimError(`relation "${tableName}" already exists`, '42P07');
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    // CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx> ON <table> (<cols>)
+    if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(clean)) {
+      const m = clean.match(
+        /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[a-zA-Z0-9_."]+\s+ON\s+([a-zA-Z0-9_."]+)\s*\(([^)]+)\)$/i,
+      );
+      if (!m || /[@#$\\;]/.test(clean)) {
+        throw new PgShimError(`syntax error in CREATE INDEX: ${clean.slice(0, 100)}`, '42601');
+      }
+      this.getTable(stripIdentifier(m[1]));
+      return { rows: [], rowCount: 0 };
+    }
+
+    // ALTER TABLE [IF EXISTS] <table> <actions>
+    if (/^ALTER\s+TABLE\b/i.test(clean)) {
+      const m = clean.match(/^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-zA-Z0-9_."]+)\s+([\s\S]+)$/i);
+      if (!m) {
+        throw new PgShimError(`syntax error in ALTER TABLE: ${clean.slice(0, 100)}`, '42601');
+      }
+      const unquoted = m[2].replace(/'(?:''|[^'])*'/g, '');
+      if (/[@#$\\;]/.test(unquoted)) {
+        throw new PgShimError(`syntax error in ALTER TABLE near "${m[2].slice(0, 40)}"`, '42601');
+      }
+      const actions = splitTopLevelCommas(m[2]);
+      if (
+        actions.length === 0 ||
+        actions.some(
+          (a) =>
+            !/^(?:ADD\s+(?:COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?|CONSTRAINT\s+)|DROP\s+(?:COLUMN|CONSTRAINT)|ALTER\s+COLUMN|RENAME\s+)/i.test(
+              a,
+            ),
+        )
+      ) {
+        throw new PgShimError(`syntax error in ALTER TABLE action: ${m[2].slice(0, 80)}`, '42601');
+      }
+      this.getTable(stripIdentifier(m[1]));
+      return { rows: [], rowCount: 0 };
+    }
+
+    // ALTER ROLE <role> SET ...
+    if (/^ALTER\s+ROLE\b/i.test(clean)) {
+      if (!/^ALTER\s+ROLE\s+[a-zA-Z0-9_"]+\s+SET\s+[a-zA-Z0-9_.]+\s*=\s*[\s\S]+$/i.test(clean)) {
+        throw new PgShimError(`syntax error in ALTER ROLE: ${clean.slice(0, 80)}`, '42601');
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    // GRANT ... TO ...
+    if (/^GRANT\b/i.test(clean)) {
+      if (!/^GRANT\s+[\s\S]+\s+TO\s+[a-zA-Z0-9_,\s"]+$/i.test(clean)) {
+        throw new PgShimError(`syntax error in GRANT: ${clean.slice(0, 80)}`, '42601');
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    // DO $$ ... END $$
+    if (/^DO\b/i.test(clean)) {
+      if (!/^DO\s+(\$[a-zA-Z0-9_]*\$)[\s\S]+\bBEGIN\b[\s\S]+\bEND\b[\s\S]*\1$/i.test(clean)) {
+        throw new PgShimError(`syntax error in DO block: ${clean.slice(0, 80)}`, '42601');
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    throw new PgShimError(`syntax error or unsupported DDL: ${clean.slice(0, 100)}`, '42601');
   }
 
   private execInsert(sql: string, params: any[]): PgQueryResult {
@@ -672,53 +923,95 @@ export class PgShimDatabase {
   }
 
   private matchesWhere(row: Record<string, any>, whereClause: string, params: any[]): boolean {
-    if (!whereClause.trim()) return true;
-    const parts = whereClause.split(/\s+AND\s+/i);
-    for (const part of parts) {
-      const cond = part.trim().replace(/^\(|\)$/g, '').trim();
-      let m = cond.match(/^UPPER\(TRIM\(([a-zA-Z0-9_.]+)\)\)\s*=\s*UPPER\(TRIM\(([^)]+)\)\)$/i);
-      if (m) {
-        const col = m[1].split('.').pop()!.toLowerCase();
-        const val = parseSqlLiteral(m[2], params);
-        if (String(row[col] ?? '').trim().toUpperCase() !== String(val ?? '').trim().toUpperCase()) return false;
-        continue;
-      }
-      m = cond.match(/^([a-zA-Z0-9_.]+)(?:::[a-zA-Z]+)?\s*(=|!=|<>|<=|>=|<|>)\s*(.+)$/i);
-      if (m) {
-        const col = m[1].split('.').pop()!.toLowerCase();
-        const op = m[2];
-        const rhsRaw = parseSqlLiteral(m[3], params);
-        let lhs = row[col];
-        let rhs = rhsRaw;
-        if (col.includes('date')) {
-          lhs = normalizeDateStr(lhs);
-          rhs = normalizeDateStr(rhs);
-        }
-        if (op === '=') { if (lhs != rhs) return false; }
-        else if (op === '!=' || op === '<>') { if (lhs == rhs) return false; }
-        else if (op === '<=') { if (!(lhs <= rhs)) return false; }
-        else if (op === '>=') { if (!(lhs >= rhs)) return false; }
-        else if (op === '<') { if (!(lhs < rhs)) return false; }
-        else if (op === '>') { if (!(lhs > rhs)) return false; }
-        continue;
-      }
-      m = cond.match(/^([a-zA-Z0-9_.]+)\s+IN\s*\(([^)]+)\)$/i);
-      if (m) {
-        const col = m[1].split('.').pop()!.toLowerCase();
-        const items = splitTopLevelCommas(m[2]).map((x) => parseSqlLiteral(x, params));
-        if (!items.includes(row[col])) return false;
-        continue;
-      }
-      m = cond.match(/^([a-zA-Z0-9_.]+)\s+IS\s+(NOT\s+)?NULL$/i);
-      if (m) {
-        const col = m[1].split('.').pop()!.toLowerCase();
-        const isNot = Boolean(m[2]);
-        const isNull = row[col] === null || row[col] === undefined;
-        if (isNot ? isNull : !isNull) return false;
-        continue;
-      }
+    const clean = unwrapBalancedParens(whereClause);
+    if (!clean) return true;
+
+    const orParts = splitTopLevelKeyword(clean, 'OR');
+    if (orParts.length > 1) {
+      return orParts.some((part) => this.matchesWhere(row, part, params));
     }
-    return true;
+
+    const andParts = splitTopLevelKeyword(clean, 'AND');
+    if (andParts.length > 1) {
+      return andParts.every((part) => this.matchesWhere(row, part, params));
+    }
+
+    const cond = unwrapBalancedParens(clean);
+
+    // UPPER(TRIM(col)) = UPPER(TRIM(val))
+    let m = cond.match(/^UPPER\(TRIM\(([a-zA-Z0-9_.]+)\)\)\s*=\s*UPPER\(TRIM\(([^)]+)\)\)$/i);
+    if (m) {
+      const col = m[1].split('.').pop()!.toLowerCase();
+      const val = evalSqlValueExpr(m[2], params);
+      return String(row[col] ?? '').trim().toUpperCase() === String(val ?? '').trim().toUpperCase();
+    }
+
+    // col [NOT] LIKE / ILIKE pattern
+    m = cond.match(/^([a-zA-Z0-9_.]+)(?:\s*::\s*(?:double\s+precision|character\s+varying|[a-zA-Z0-9_]+))?\s+(NOT\s+)?(I?LIKE)\s+([\s\S]+)$/i);
+    if (m) {
+      const col = m[1].split('.').pop()!.toLowerCase();
+      const isNot = Boolean(m[2]);
+      const isIlike = m[3].toUpperCase() === 'ILIKE';
+      const pat = evalSqlValueExpr(m[4], params);
+      if (row[col] === null || row[col] === undefined || pat === null || pat === undefined) {
+        return false;
+      }
+      const matched = sqlLikeToRegex(String(pat), isIlike).test(String(row[col]));
+      return isNot ? !matched : matched;
+    }
+
+    // col [NOT] IN (...)
+    m = cond.match(/^([a-zA-Z0-9_.]+)(?:\s*::\s*(?:double\s+precision|character\s+varying|[a-zA-Z0-9_]+))?\s+(NOT\s+)?IN\s*\(([^)]+)\)$/i);
+    if (m) {
+      const col = m[1].split('.').pop()!.toLowerCase();
+      const isNot = Boolean(m[2]);
+      const items = splitTopLevelCommas(m[3]).map((x) => evalSqlValueExpr(x, params));
+      const matched = items.includes(row[col]);
+      return isNot ? !matched : matched;
+    }
+
+    // col IS [NOT] NULL
+    m = cond.match(/^([a-zA-Z0-9_.]+)(?:\s*::\s*(?:double\s+precision|character\s+varying|[a-zA-Z0-9_]+))?\s+IS\s+(NOT\s+)?NULL$/i);
+    if (m) {
+      const col = m[1].split('.').pop()!.toLowerCase();
+      const isNot = Boolean(m[2]);
+      const isNull = row[col] === null || row[col] === undefined;
+      return isNot ? !isNull : isNull;
+    }
+
+    // col op expr (supports date casts and date interval arithmetic)
+    m = cond.match(/^([a-zA-Z0-9_.]+)(\s*::\s*(?:double\s+precision|character\s+varying|[a-zA-Z0-9_]+))?\s*(=|!=|<>|<=|>=|<|>)\s*([\s\S]+)$/i);
+    if (m) {
+      const col = m[1].split('.').pop()!.toLowerCase();
+      const lhsCast = (m[2] || '').toLowerCase();
+      const op = m[3];
+      const rhsStr = m[4].trim();
+      const rhsRaw = evalSqlValueExpr(rhsStr, params);
+      let lhs = row[col];
+      let rhs = rhsRaw;
+      if (lhs === null || lhs === undefined || rhs === null || rhs === undefined) {
+        return false;
+      }
+      if (col.includes('date') || lhsCast.includes('date') || /::date\b/i.test(rhsStr)) {
+        lhs = normalizeDateStr(lhs);
+        rhs = normalizeDateStr(rhs);
+      } else if (typeof lhs === 'number' || typeof rhs === 'number') {
+        const nl = Number(lhs);
+        const nr = Number(rhs);
+        if (Number.isFinite(nl) && Number.isFinite(nr)) {
+          lhs = nl;
+          rhs = nr;
+        }
+      }
+      if (op === '=') return lhs == rhs;
+      if (op === '!=' || op === '<>') return lhs != rhs;
+      if (op === '<=') return lhs <= rhs;
+      if (op === '>=') return lhs >= rhs;
+      if (op === '<') return lhs < rhs;
+      if (op === '>') return lhs > rhs;
+    }
+
+    throw new PgShimError(`Unsupported WHERE operator in pgShim: ${cond.slice(0, 100)}`, '0A000');
   }
 
   private execUpdate(sql: string, params: any[]): PgQueryResult {
@@ -762,15 +1055,24 @@ export class PgShimDatabase {
       : { rows: [], rowCount: updatedRows.length };
   }
 
-  private execDelete(sql: string, params: any[]): PgQueryResult {
+  private execDelete(sql: string, params: any[], role: PgRole = 'bot_loader'): PgQueryResult {
     const returningMatch = sql.match(/\bRETURNING\s+(.+)$/i);
     const body = returningMatch ? sql.slice(0, returningMatch.index).trim() : sql;
     const m = body.match(/^DELETE\s+FROM\s+([a-zA-Z0-9_."]+)(?:\s+WHERE\s+([\s\S]+))?$/i);
     if (!m) throw new PgShimError(`Invalid DELETE syntax: ${sql.slice(0, 100)}`, '42601');
 
     const tableName = stripIdentifier(m[1]);
+    if (role === 'bot_loader' && BOT_LOADER_NO_DELETE_TABLES.has(tableName)) {
+      throw new PgShimError(
+        `permission denied for table ${tableName} (role bot_loader has SELECT, INSERT, UPDATE only)`,
+        '42501',
+      );
+    }
     const store = this.getTable(tableName);
     const whereClause = m[2]?.trim() || '';
+    if (store.rows.length === 0 && whereClause) {
+      this.matchesWhere({}, whereClause, params);
+    }
 
     const deleted: Record<string, any>[] = [];
     const kept: Record<string, any>[] = [];
@@ -802,6 +1104,9 @@ export class PgShimDatabase {
     const limitRaw = m[6]?.trim();
 
     const store = this.getTable(tableName);
+    if (store.rows.length === 0 && whereClause) {
+      this.matchesWhere({}, whereClause, params);
+    }
     let rows = store.rows.filter((r) => this.matchesWhere(r, whereClause, params));
 
     // Aggregate check (COUNT(*) / SUM(sale_qty))
@@ -810,17 +1115,19 @@ export class PgShimDatabase {
       const out: Record<string, any> = {};
       for (const expr of exprs) {
         const aliasMatch = expr.match(/^([\s\S]+?)\s+AS\s+([a-zA-Z0-9_"]+)$/i);
-        const core = (aliasMatch ? aliasMatch[1] : expr).trim().replace(/::[a-zA-Z0-9_]+$/i, '').trim();
-        const alias = stripIdentifier(aliasMatch ? aliasMatch[2] : core.replace(/[^a-zA-Z0-9_]/g, '_'));
+        const core = (aliasMatch ? aliasMatch[1] : expr).trim().replace(PG_TYPE_CAST_RE, '').trim();
         if (/^COUNT\s*\(\s*\*\s*\)/i.test(core)) {
-          out[alias === '*' ? 'count' : alias] = rows.length;
+          const alias = aliasMatch ? stripIdentifier(aliasMatch[2]) : 'count';
+          out[alias] = rows.length;
         } else if (/COALESCE\s*\(\s*SUM\s*\(\s*([a-zA-Z0-9_]+)\s*\)/i.test(core)) {
           const sm = core.match(/SUM\s*\(\s*([a-zA-Z0-9_]+)\s*\)/i)!;
           const col = sm[1].toLowerCase();
+          const alias = aliasMatch ? stripIdentifier(aliasMatch[2]) : 'coalesce';
           out[alias] = rows.reduce((s, r) => s + Number(r[col] || 0), 0);
         } else if (/SUM\s*\(\s*([a-zA-Z0-9_]+)\s*\)/i.test(core)) {
           const sm = core.match(/SUM\s*\(\s*([a-zA-Z0-9_]+)\s*\)/i)!;
           const col = sm[1].toLowerCase();
+          const alias = aliasMatch ? stripIdentifier(aliasMatch[2]) : 'sum';
           out[alias] = rows.length > 0 ? rows.reduce((s, r) => s + Number(r[col] || 0), 0) : null;
         }
       }
@@ -857,22 +1164,94 @@ export class PgShimDatabase {
 
     const colSpecs = splitTopLevelCommas(selectColsRaw).map((spec) => {
       const aliasMatch = spec.match(/^([\s\S]+?)\s+AS\s+([a-zA-Z0-9_"]+)$/i);
-      const expr = (aliasMatch ? aliasMatch[1] : spec).trim().replace(/::[a-zA-Z0-9_]+/gi, '').trim();
-      const colMatch = expr.match(/^(?:COALESCE\s*\(\s*)?(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)/i);
+      const expr = (aliasMatch ? aliasMatch[1] : spec).trim().replace(PG_TYPE_CAST_RE, '').trim();
+
+      const toCharMatch = expr.match(
+        /^to_char\s*\(\s*(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)\s*,\s*'([^']+)'\s*\)$/i,
+      );
+      if (toCharMatch) {
+        const sourceCol = toCharMatch[1].toLowerCase();
+        const fmt = toCharMatch[2];
+        const outCol = stripIdentifier(aliasMatch ? aliasMatch[2] : 'to_char');
+        return { kind: 'to_char' as const, sourceCol, outCol, fmt };
+      }
+
+      const coalesceMatch = expr.match(
+        /^COALESCE\s*\(\s*(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)\s*,\s*([\s\S]+)\)$/i,
+      );
+      if (coalesceMatch) {
+        const sourceCol = coalesceMatch[1].toLowerCase();
+        const fallback = parseSqlLiteral(coalesceMatch[2], params);
+        const outCol = stripIdentifier(aliasMatch ? aliasMatch[2] : sourceCol);
+        return { kind: 'coalesce' as const, sourceCol, outCol, fallback };
+      }
+
+      const colMatch = expr.match(/^(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)/i);
       const sourceCol = (colMatch ? colMatch[1] : expr).toLowerCase();
       const outCol = stripIdentifier(aliasMatch ? aliasMatch[2] : sourceCol);
-      return { sourceCol, outCol };
+      return { kind: 'col' as const, sourceCol, outCol };
     });
 
     const projected = rows.map((r) => {
       const obj: Record<string, any> = {};
-      for (const { sourceCol, outCol } of colSpecs) {
-        obj[outCol] = r[sourceCol] !== undefined ? structuredClone(r[sourceCol]) : null;
+      for (const spec of colSpecs) {
+        const raw = r[spec.sourceCol];
+        if (spec.kind === 'to_char') {
+          if (raw === undefined || raw === null || raw === '') {
+            obj[spec.outCol] = null;
+          } else if (spec.fmt.toUpperCase() === 'YYYY-MM-DD') {
+            obj[spec.outCol] = normalizeDateStr(raw);
+          } else {
+            obj[spec.outCol] = String(raw);
+          }
+        } else if (spec.kind === 'coalesce') {
+          obj[spec.outCol] = raw !== undefined && raw !== null ? structuredClone(raw) : spec.fallback;
+        } else {
+          obj[spec.outCol] = raw !== undefined ? structuredClone(raw) : null;
+        }
       }
       return obj;
     });
 
     return { rows: projected, rowCount: projected.length };
+  }
+
+  private execVerdictPriorRows(params: any[]): PgQueryResult {
+    const saleDate = normalizeDateStr(params[0]);
+    if (!saleDate) return { rows: [], rowCount: 0 };
+    const allRows = this.getTable('sale_tracker').rows;
+    const priorDates = allRows
+      .map((r) => normalizeDateStr(r.sale_date))
+      .filter((d): d is string => Boolean(d && d < saleDate))
+      .sort();
+    const maxPriorDate = priorDates.at(-1);
+    if (!maxPriorDate) return { rows: [], rowCount: 0 };
+    const rows = allRows
+      .filter((r) => normalizeDateStr(r.sale_date) === maxPriorDate)
+      .map((r) => ({
+        erp_code: r.erp_code,
+        alds_name: r.alds_name ?? null,
+        state: r.state ?? null,
+        tm: r.tm ?? null,
+        sale_qty: Number(r.sale_qty ?? 0),
+        scheme: Number(r.scheme ?? 0),
+      }));
+    return { rows, rowCount: rows.length };
+  }
+
+  private execVerdictMtdByErp(params: any[]): PgQueryResult {
+    const saleDate = normalizeDateStr(params[0]);
+    if (!saleDate) return { rows: [], rowCount: 0 };
+    const monthStart = `${saleDate.slice(0, 7)}-01`;
+    const grouped = new Map<string, number>();
+    for (const r of this.getTable('sale_tracker').rows) {
+      const d = normalizeDateStr(r.sale_date);
+      if (!d || d < monthStart || d > saleDate) continue;
+      const erp = String(r.erp_code);
+      grouped.set(erp, (grouped.get(erp) ?? 0) + Number(r.sale_qty ?? 0));
+    }
+    const rows = [...grouped.entries()].map(([erp_code, mtd_qty]) => ({ erp_code, mtd_qty }));
+    return { rows, rowCount: rows.length };
   }
 
   private execTelemetryHistoryRows(): PgQueryResult {

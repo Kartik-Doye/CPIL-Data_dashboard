@@ -242,7 +242,7 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
     assert.equal(VALID_INDIAN_STATES.has('ELANGO R' as any), false);
     const tel = buildExecutiveTelemetryFixture();
     const gam = computeGam({ currentTms: tel.tm_summary, previousDayTms: [], dailyTmHistory: [], asOfDate: '2026-12-01' });
-    const html = renderToStaticMarkup(React.createElement(Leaderboard, { tms: tel.tm_summary, stations: tel.all_stations, date: '2026-12-01', gamification: gam }));
+    const html = renderToStaticMarkup(React.createElement(Leaderboard, { tms: tel.tm_summary, stations: tel.all_stations, date: '2026-12-01', tmGamification: gam }));
     assert.match(html, /Elango R/);
     const email = buildExecutiveEmail(buildExecutiveTelemetryFixture({ date: tel.date, overrides: { tm_gamification: gam } }));
     assert.match(email.html, /Elango R/);
@@ -266,16 +266,21 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
         body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
       });
       assert.equal(ingest2.status, 200);
-      assert.ok(ingest2.json().verdict);
+      const verdict = ingest2.json().verdict;
+      assert.ok(verdict);
 
       const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
         headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
-        body: { saleDate: '2026-12-02' },
+        body: { saleDate: '2026-12-02', verdict },
       });
       assert.equal(dispatchRes.status, 200);
+      const payload = dispatchRes.json();
+      assert.equal(payload.whatsapp?.ok, true, `Expected whatsapp.ok === true, got: ${JSON.stringify(payload.whatsapp)}`);
+      assert.equal(payload.email?.ok, true, `Expected email.ok === true, got: ${JSON.stringify(payload.email)}`);
       const transports = await srv.getCapturedTransports();
-      assert.ok(transports.emails.length >= 1 || dispatchRes.json().email);
+      assert.ok(transports.whatsapp.length >= 1, 'Expected >= 1 WhatsApp gateway call');
+      assert.ok(transports.emails.length >= 1, 'Expected >= 1 captured email');
     } finally {
       await srv.stop();
     }
@@ -354,7 +359,7 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
     const tel = buildExecutiveTelemetryFixture({ date: '2026-12-04' });
     const gam = computeGam({ currentTms: tel.tm_summary, previousDayTms: tel.tm_summary, dailyTmHistory: [], asOfDate: '2026-12-04' });
     assert.ok(gam.trophies.length >= 2);
-    const lbHtml = renderToStaticMarkup(React.createElement(Leaderboard, { tms: tel.tm_summary, stations: tel.all_stations, date: '2026-12-04', gamification: gam }));
+    const lbHtml = renderToStaticMarkup(React.createElement(Leaderboard, { tms: tel.tm_summary, stations: tel.all_stations, date: '2026-12-04', tmGamification: gam }));
     assert.match(lbHtml, /TM of the Week/);
     const email = buildExecutiveEmail(buildExecutiveTelemetryFixture({ date: tel.date, overrides: { tm_gamification: gam } }));
     assert.match(email.html, /TM of the Week/);

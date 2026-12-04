@@ -14,6 +14,8 @@ import { RSPDisparityReport } from './components/RSPDisparityReport';
 import { FreeSaleLeakageAudit } from './components/FreeSaleLeakageAudit';
 import { TMLeaderboard } from './components/TMLeaderboard';
 import { CustomerChurnPredictor } from './components/CustomerChurnPredictor';
+import { AccountabilityBanner } from './components/AccountabilityBanner';
+import { MorningStoriesCarousel } from './components/MorningStoriesCarousel';
 import { ExecutiveTelemetry, StationRecord, DatabaseDiagnostics } from './types';
 import { getStatePeriodView, getTMPeriodView, getTypePeriodView } from './engine/analyticsViews';
 import { Loader2, Database, RefreshCw, AlertTriangle, Upload } from 'lucide-react';
@@ -291,6 +293,15 @@ export function App() {
     setTimeout(() => setToastMessage(null), productConfig.ui.toastDurationMs);
   };
 
+  const handleSelectStationByCode = (erpCode: string) => {
+    const normalized = (erpCode || '').trim().toUpperCase();
+    if (!normalized) return;
+    const found = data?.all_stations?.find((s) => s.erp_code.trim().toUpperCase() === normalized);
+    if (found) {
+      setSelectedStationFor360(found);
+    }
+  };
+
   const filteredStations = useMemo(() => {
     if (!data?.all_stations) return [];
 
@@ -537,23 +548,43 @@ export function App() {
         )}
 
         {data && (
-          <Suspense
-            fallback={
-              <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-400">
-                <Loader2 className="w-6 h-6 animate-spin text-orange-500" />
-                <p className="text-xs font-medium">Loading report module...</p>
+          <>
+            {data.action_ledger && (
+              <div className={isCompact ? 'mb-4' : 'mb-5'}>
+                <AccountabilityBanner
+                  summary={data.action_ledger}
+                  isCompact={isCompact}
+                  onSelectStationCode={handleSelectStationByCode}
+                  onOpenAdvisor={() => setActiveTab('ai_advisor')}
+                />
               </div>
-            }
-          >
-            {activeTab === 'master' && (
-              <MasterDashboard
-                data={data}
-                filteredStations={filteredStations}
-                isCompact={isCompact}
-                onSelectStation={setSelectedStationFor360}
-                onNavigateToTab={setActiveTab}
-              />
             )}
+
+            <Suspense
+              fallback={
+                <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-400">
+                  <Loader2 className="w-6 h-6 animate-spin text-orange-500" />
+                  <p className="text-xs font-medium">Loading report module...</p>
+                </div>
+              }
+            >
+              {activeTab === 'master' && (
+                <div className={isCompact ? 'space-y-4' : 'space-y-6'}>
+                  <MorningStoriesCarousel
+                    stories={data.morning_stories || []}
+                    date={data.date}
+                    isCompact={isCompact}
+                    onSelectStationCode={handleSelectStationByCode}
+                  />
+                  <MasterDashboard
+                    data={data}
+                    filteredStations={filteredStations}
+                    isCompact={isCompact}
+                    onSelectStation={setSelectedStationFor360}
+                    onNavigateToTab={setActiveTab}
+                  />
+                </div>
+              )}
 
             {activeTab === 'ai_advisor' && (
               <AIRecommendationsReport
@@ -652,6 +683,7 @@ export function App() {
                 date={data.date}
                 isCompact={isCompact}
                 tmTargetMeta={data.tm_target_meta}
+                tmGamification={data.tm_gamification}
               />
             )}
 
@@ -687,7 +719,8 @@ export function App() {
                 onSelectTab={setActiveTab}
               />
             )}
-          </Suspense>
+            </Suspense>
+          </>
         )}
       </main>
 

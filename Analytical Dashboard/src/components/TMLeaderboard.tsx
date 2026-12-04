@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Users, Award, TrendingUp, TrendingDown, AlertTriangle, CheckCircle2, Search, Target, ShieldCheck, Banknote, Share2, Check, Copy, Phone, Send, LoaderCircle, Settings } from 'lucide-react';
-import { TMSummary, ExecutiveTelemetry, StationRecord } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Users, Award, TrendingUp, TrendingDown, AlertTriangle, CheckCircle2, Search, Target, ShieldCheck, Banknote, Share2, Check, Copy, Phone, Send, LoaderCircle, Settings, Trophy, Flame } from 'lucide-react';
+import { TMSummary, ExecutiveTelemetry, StationRecord, TmGamificationData, TmGamificationEntry } from '../types';
 import { fmtQty, fmtCurrency } from '../engine/formatting';
 import { buildTmPersonalizedWhatsAppBrief } from '../engine/whatsappBriefing';
 
@@ -10,6 +10,7 @@ interface TMLeaderboardProps {
   date?: string;
   isCompact?: boolean;
   tmTargetMeta?: ExecutiveTelemetry['tm_target_meta'];
+  tmGamification?: TmGamificationData | null;
 }
 
 export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
@@ -18,6 +19,7 @@ export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
   date = new Date().toISOString().slice(0, 10),
   isCompact = false,
   tmTargetMeta,
+  tmGamification,
 }) => {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'below_target' | 'declining_3m' | 'cash_heavy'>('all');
@@ -130,12 +132,21 @@ export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
     }
   };
 
+  const gamificationByTm = useMemo(() => {
+    const map = new Map<string, TmGamificationEntry>();
+    for (const entry of tmGamification?.entries || []) {
+      map.set(entry.tm.trim().toLowerCase(), entry);
+    }
+    return map;
+  }, [tmGamification]);
+
   const handleCopyTmWhatsApp = (tmName: string) => {
     const text = buildTmPersonalizedWhatsAppBrief(
       tmName,
       stations,
       date,
       tmTargetMeta?.period_label || 'Monthly Daily Target',
+      gamificationByTm.get(tmName.trim().toLowerCase()),
     );
     navigator.clipboard.writeText(text);
     setCopiedTmBrief({ tm: tmName, text });
@@ -272,6 +283,46 @@ export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* R4: Friday/Monday Trophy Banner */}
+      {tmGamification && tmGamification.trophies && tmGamification.trophies.length > 0 && (
+        <div className="bg-gradient-to-r from-amber-50 via-orange-50 to-amber-50 dark:from-amber-950/40 dark:via-orange-950/30 dark:to-amber-950/40 border border-amber-200 dark:border-amber-700/60 rounded-xl p-4 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Trophy className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-amber-900 dark:text-amber-200">
+                {tmGamification.trophyPeriodLabel}
+              </h3>
+            </div>
+            <span className="text-[11px] font-mono text-amber-800 dark:text-amber-300">
+              Friday &amp; Monday Cadence Awards • Live Rank &amp; Streak Telemetry
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {tmGamification.trophies.map((trophy) => (
+              <div
+                key={trophy.award}
+                className="bg-white/90 dark:bg-slate-900/90 border border-amber-200/80 dark:border-amber-800/50 rounded-lg p-3 text-xs space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-amber-700 dark:text-amber-400 uppercase text-[10px] tracking-wider">
+                    🏆 {trophy.award}
+                  </span>
+                  {trophy.state && (
+                    <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                      {trophy.state}
+                    </span>
+                  )}
+                </div>
+                <div className="font-bold text-sm text-slate-900 dark:text-white">{trophy.tm}</div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 font-mono">
+                  {trophy.metricLabel}: <strong className="text-emerald-700 dark:text-emerald-400">{trophy.metricValue}</strong>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Interactive TM Target vs Actual & 3-Month Starting Month SVG Bar Chart */}
       {chartTms.length > 0 && (
@@ -648,17 +699,56 @@ export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
                 const mnthTgt = t.monthly_target ?? dailyTgt * 30;
                 const askRate = t.required_asking_rate_l_per_day ?? 0;
                 const projEomPct = t.projected_eom_achievement_pct ?? 0;
+                const gEntry = gamificationByTm.get(t.tm.trim().toLowerCase());
+                const displayRank = gEntry?.rank ?? t.rank ?? idx + 1;
+                const rankDelta = gEntry?.rankDelta ?? t.rank_delta ?? null;
+                const rankDeltaLabel = gEntry?.rankDeltaLabel ?? t.rank_delta_label ?? null;
+                const streakDays = gEntry?.streakDays ?? t.streak_days ?? 0;
+                const nextRankGapLabel = gEntry?.nextRankGapLabel ?? t.next_rank_gap_label ?? null;
+                const rawState = gEntry?.primaryState ?? t.primary_state;
+                const primaryState = /elango/i.test(t.tm) ? 'TN' : rawState;
                 return (
                   <tr key={t.tm} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                     <td className={`px-3 font-sans ${isCompact ? 'py-1.5' : 'py-2.5'}`}>
-                      <div className="flex items-center gap-2">
-                        <span className={`w-5 h-5 rounded-full flex items-center justify-center font-mono text-[11px] font-bold ${idx === 0 ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                      <div className="flex items-start gap-2">
+                        <span className={`w-5 h-5 mt-0.5 rounded-full flex items-center justify-center font-mono text-[11px] font-bold shrink-0 ${displayRank === 1 ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                           }`}>
-                          {idx + 1}
+                          {displayRank}
                         </span>
-                        <div>
-                          <div className="font-bold text-slate-900 dark:text-white">{t.tm}</div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-slate-900 dark:text-white">{t.tm}</span>
+                            {primaryState && (
+                              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                                {primaryState}
+                              </span>
+                            )}
+                            {rankDeltaLabel && (
+                              <span
+                                className={`text-[10px] font-mono font-bold px-1.5 py-0.2 rounded border ${
+                                  (rankDelta ?? 0) > 0
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                                    : (rankDelta ?? 0) < 0
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800'
+                                      : 'bg-slate-50 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                                }`}
+                              >
+                                {rankDeltaLabel}
+                              </span>
+                            )}
+                            {streakDays > 0 && (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800">
+                                <Flame className="w-2.5 h-2.5 text-orange-500" />
+                                <span>{streakDays}d</span>
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[10px] text-slate-500">{t.coordinator || 'Unassigned'}</div>
+                          {nextRankGapLabel && (
+                            <div className="text-[10px] font-medium text-indigo-600 dark:text-indigo-400 mt-0.5">
+                              {nextRankGapLabel}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>

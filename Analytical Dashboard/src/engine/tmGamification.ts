@@ -349,7 +349,9 @@ export function computeTmGamification(input: ComputeTmGamificationInput): TmGami
       for (const d of recent7Dates) {
         if (d === asOfDate) continue;
         const pt = historyByDate.get(d)?.get(tmKey);
-        if (pt) effSamples.push(pt.efficiency_pct);
+        if (pt && (pt.daily_target > 0 || pt.efficiency_pct > 0)) {
+          effSamples.push(pt.efficiency_pct);
+        }
       }
       const avgEff = effSamples.reduce((s, v) => s + v, 0) / Math.max(1, effSamples.length);
       return {
@@ -381,7 +383,10 @@ export function computeTmGamification(input: ComputeTmGamificationInput): TmGami
       const tmRow = ranked.find((r) => r.tm.trim().toLowerCase() === tmKey);
       const currentEff = tmRow?.efficiency_pct ?? 0;
       const prevPt = resolvedPreviousDate ? historyByDate.get(resolvedPreviousDate)?.get(tmKey) : undefined;
-      const effGain = prevPt ? Number((currentEff - prevPt.efficiency_pct).toFixed(1)) : 0;
+      const effGain =
+        prevPt && (prevPt.daily_target > 0 || prevPt.efficiency_pct > 0)
+          ? Number((currentEff - prevPt.efficiency_pct).toFixed(1))
+          : 0;
       return {
         entry,
         rankDelta: entry.rankDelta ?? -999,
@@ -440,7 +445,50 @@ export function computeTmGamification(input: ComputeTmGamificationInput): TmGami
 
 export function formatTmTrophyLines(data?: TmGamificationData | null): string[] {
   if (!data || !data.trophies || data.trophies.length === 0) return [];
+  if (!isFridayOrMonday(data.asOfDate).isAwardDay) return [];
   return data.trophies.map((t) => t.summaryLine);
+}
+
+export function mergeTmHistoryWithDerivedTargets(
+  snapshotHistory: TmDailyHistoryPoint[],
+  derivedPoints: TmDailyHistoryPoint[],
+): TmDailyHistoryPoint[] {
+  const mergedByKey = new Map<string, TmDailyHistoryPoint>();
+  for (const pt of snapshotHistory) {
+    const d = (pt.date || '').trim().slice(0, 10);
+    if (!d || isExcludedTm(pt.tm)) continue;
+    const key = `${d}|${pt.tm.trim().toLowerCase()}`;
+    const existing = mergedByKey.get(key);
+    if (!existing || (existing.daily_target <= 0 && pt.daily_target > 0)) {
+      mergedByKey.set(key, { ...pt, date: d });
+    }
+  }
+
+  for (const derived of derivedPoints) {
+    const d = (derived.date || '').trim().slice(0, 10);
+    if (!d || isExcludedTm(derived.tm)) continue;
+    const key = `${d}|${derived.tm.trim().toLowerCase()}`;
+    const existing = mergedByKey.get(key);
+    if (!existing) {
+      mergedByKey.set(key, { ...derived, date: d });
+    } else if (existing.daily_target <= 0 && derived.daily_target > 0) {
+      const saleQty = existing.total_sale_qty > 0 ? existing.total_sale_qty : derived.total_sale_qty;
+      mergedByKey.set(key, {
+        ...existing,
+        date: d,
+        state: existing.state || derived.state,
+        total_sale_qty: Number(saleQty.toFixed(2)),
+        daily_target: derived.daily_target,
+        efficiency_pct: Number(((saleQty / derived.daily_target) * 100).toFixed(1)),
+        digital_pct:
+          typeof existing.digital_pct === 'number' && existing.digital_pct > 0
+            ? existing.digital_pct
+            : derived.digital_pct,
+      });
+    }
+  }
+
+  return [...mergedByKey.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
 function isPgUndefinedTableError(err: unknown): boolean {

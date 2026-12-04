@@ -69,9 +69,18 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
       const tel = telRes.json();
       assert.equal(tel.date, '2026-12-03');
       assert.ok(tel.action_ledger, 'Telemetry must expose action_ledger across multi-day rollout');
+      assert.ok(
+        tel.action_ledger.closedCount >= 1,
+        `Expected closedCount >= 1 after Day-3 Z001 recovery, got ${tel.action_ledger.closedCount}`,
+      );
+      assert.ok(
+        tel.action_ledger.closedRecoveredLitres >= 1100,
+        `Expected closedRecoveredLitres >= 1100, got ${tel.action_ledger.closedRecoveredLitres}`,
+      );
 
       const bannerHtml = renderToStaticMarkup(React.createElement(Banner, { summary: tel.action_ledger }));
-      assert.match(bannerHtml, /Closed|Ignored/i);
+      assert.match(bannerHtml, /1,100|1100/);
+      assert.match(bannerHtml, /Closed/i);
       assert.ok(typeof reconcile === 'function');
       assert.ok(typeof computeGam === 'function');
     } finally {
@@ -159,17 +168,24 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
           isOpen: true,
           onClose: () => {},
           onUploadSuccess: () => {},
-          initialVerdict: verdict,
         }),
       );
-      assert.match(modalHtml, /Dispatch Alerts Now/i);
+      assert.match(modalHtml, /In-App Daily Sales Workbook Uploader/i);
+      assert.match(modalHtml, /Commit to PostgreSQL/i);
 
       const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
         headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
-        body: { saleDate: '2026-12-02' },
+        body: { saleDate: '2026-12-02', verdict },
       });
       assert.equal(dispatchRes.status, 200);
+      const dispatchPayload = dispatchRes.json();
+      assert.equal(dispatchPayload.whatsapp?.ok, true, `Expected whatsapp.ok === true, got: ${JSON.stringify(dispatchPayload.whatsapp)}`);
+      assert.equal(dispatchPayload.email?.ok, true, `Expected email.ok === true, got: ${JSON.stringify(dispatchPayload.email)}`);
+      const transports = await srv.getCapturedTransports();
+      assert.ok(transports.whatsapp.length >= 1, 'Expected >= 1 WhatsApp gateway call');
+      assert.match(transports.whatsapp[0].message, /INSTANT UPLOAD VERDICT/i);
+      assert.ok(transports.emails.length >= 1, 'Expected >= 1 captured email');
     } finally {
       await srv.stop();
     }
@@ -227,7 +243,7 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
     const elango = gam.entries.find((e: any) => e.tm === 'Elango R');
     assert.equal(elango.primaryState, 'TN');
     assert.ok(gam.trophies.length >= 2);
-    const lbHtml = renderToStaticMarkup(React.createElement(Leaderboard, { tms: tel.tm_summary, stations: tel.all_stations, date: '2026-12-04', gamification: gam }));
+    const lbHtml = renderToStaticMarkup(React.createElement(Leaderboard, { tms: tel.tm_summary, stations: tel.all_stations, date: '2026-12-04', tmGamification: gam }));
     assert.match(lbHtml, /TM of the Week/);
     const email = buildExecutiveEmail(buildExecutiveTelemetryFixture({ date: '2026-12-04', overrides: { tm_gamification: gam } }));
     assert.match(email.html, /TM of the Week/);

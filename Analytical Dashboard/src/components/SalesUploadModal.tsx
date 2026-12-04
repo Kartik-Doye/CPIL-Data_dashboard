@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Upload,
   X,
@@ -8,8 +8,13 @@ import {
   LoaderCircle,
   Database,
   ShieldCheck,
+  Zap,
+  Send,
+  Mail,
+  MessageSquare,
 } from 'lucide-react';
 import { fmtQty, fmtCurrency } from '../engine/formatting';
+import type { IngestionVerdict } from '../types';
 
 interface SalesPreviewPayload {
   valid: boolean;
@@ -35,20 +40,200 @@ interface SalesPreviewPayload {
   }>;
 }
 
+interface DispatchChannelStatus {
+  ok: boolean;
+  status: string;
+  message: string;
+  recipientCount?: number;
+}
+
+interface DispatchNowResponse {
+  success: boolean;
+  saleDate: string;
+  whatsapp: DispatchChannelStatus;
+  email: DispatchChannelStatus;
+}
+
+export interface IngestionVerdictPanelProps {
+  verdict: IngestionVerdict;
+  commitMessage?: string | null;
+  dispatchingAlerts?: boolean;
+  dispatchResult?: DispatchNowResponse | null;
+  dispatchError?: string | null;
+  onDispatchAlertsNow: () => void;
+}
+
+export const IngestionVerdictPanel: React.FC<IngestionVerdictPanelProps> = ({
+  verdict,
+  commitMessage = null,
+  dispatchingAlerts = false,
+  dispatchResult = null,
+  dispatchError = null,
+  onDispatchAlertsNow,
+}) => (
+  <div className="space-y-4">
+    {/* Instant Ingestion Verdict Header */}
+    <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold text-xs">
+          <Zap className="w-4 h-4 text-amber-500" />
+          <span>Instant Ingestion Verdict — {verdict.saleDate}</span>
+        </div>
+        <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 font-semibold">
+          {verdict.elapsedMs}ms (&lt;5s SLA)
+        </span>
+      </div>
+      {commitMessage && (
+        <p className="text-xs text-emerald-900 dark:text-emerald-200">{commitMessage}</p>
+      )}
+    </div>
+
+    {/* Verdict KPI Summary */}
+    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+        <span className="text-[10px] text-slate-500 block">Uploaded Litres</span>
+        <span className="font-mono font-bold text-sm text-slate-900 dark:text-white">
+          {fmtQty(verdict.totalLitres)} L
+        </span>
+      </div>
+      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+        <span className="text-[10px] text-slate-500 block">Day-1 Zero Sale</span>
+        <span className={`font-mono font-bold text-sm ${verdict.day1ZeroSaleStations.length > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+          {verdict.day1ZeroSaleStations.length} Stations
+        </span>
+      </div>
+      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+        <span className="text-[10px] text-slate-500 block">Scheme Jumps</span>
+        <span className={`font-mono font-bold text-sm ${verdict.schemeJumps.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+          {verdict.schemeJumps.length} Stations
+        </span>
+      </div>
+      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+        <span className="text-[10px] text-slate-500 block">TM MTD Milestones</span>
+        <span className="font-mono font-bold text-sm text-indigo-600 dark:text-indigo-400">
+          {verdict.tmMtdMilestones.length} TMs
+        </span>
+      </div>
+    </div>
+
+    {/* Alerts Feed */}
+    {verdict.alerts.length > 0 ? (
+      <div className="space-y-2">
+        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          Instant Anomaly &amp; Milestone Alerts ({verdict.alerts.length})
+        </div>
+        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+          {verdict.alerts.map((alert, idx) => (
+            <div
+              key={`${alert.type}-${alert.erp_code || alert.tm || idx}`}
+              className={`p-2.5 rounded-lg border text-xs ${
+                alert.severity === 'critical'
+                  ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200'
+                  : alert.severity === 'warning'
+                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+              }`}
+            >
+              <div className="font-bold">{alert.title}</div>
+              <div className="text-[11px] opacity-90 mt-0.5">{alert.detail}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : (
+      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2">
+        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+        <span>No Day-1 Zero Sale or Scheme Jump anomalies detected in this upload.</span>
+      </div>
+    )}
+
+    {/* 1-Click Dispatch Alerts Now + Channel Status */}
+    <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 space-y-2.5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="text-xs">
+          <div className="font-bold text-indigo-950 dark:text-indigo-200">
+            1-Click Executive Alert Dispatch (WhatsApp + Gmail)
+          </div>
+          <div className="text-[11px] text-indigo-700 dark:text-indigo-300/90">
+            Send this Instant Verdict &amp; executive brief simultaneously to WhatsApp and Gmail recipients.
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onDispatchAlertsNow}
+          disabled={dispatchingAlerts}
+          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-400 text-white shadow-xs transition-colors cursor-pointer shrink-0"
+        >
+          {dispatchingAlerts ? (
+            <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Send className="w-3.5 h-3.5" />
+          )}
+          <span>{dispatchingAlerts ? 'Dispatching...' : 'Dispatch Alerts Now'}</span>
+        </button>
+      </div>
+
+      {dispatchError && (
+        <div className="text-xs text-rose-700 dark:text-rose-300 font-medium">
+          {dispatchError}
+        </div>
+      )}
+
+      {dispatchResult && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+          <div
+            className={`p-2 rounded-lg border flex items-start gap-2 ${
+              dispatchResult.whatsapp.ok
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">WhatsApp ({dispatchResult.whatsapp.status})</div>
+              <div>{dispatchResult.whatsapp.message}</div>
+            </div>
+          </div>
+          <div
+            className={`p-2 rounded-lg border flex items-start gap-2 ${
+              dispatchResult.email.ok
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+            }`}
+          >
+            <Mail className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">Gmail ({dispatchResult.email.status})</div>
+              <div>{dispatchResult.email.message}</div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  </div>
+);
+
 interface SalesUploadModalProps {
   isOpen: boolean;
   onClose: () => void;
   onUploadSuccess: (saleDate: string, message: string) => void;
+  initialVerdict?: IngestionVerdict | null;
 }
 
 export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
   isOpen,
   onClose,
   onUploadSuccess,
+  initialVerdict,
 }) => {
   const [fileName, setFileName] = useState('');
   const [base64Data, setBase64Data] = useState('');
   const [preview, setPreview] = useState<SalesPreviewPayload | null>(null);
+  const [verdict, setVerdict] = useState<IngestionVerdict | null>(initialVerdict ?? null);
+  const [commitMessage, setCommitMessage] = useState<string | null>(null);
+  const [dispatchingAlerts, setDispatchingAlerts] = useState(false);
+  const [dispatchResult, setDispatchResult] = useState<DispatchNowResponse | null>(null);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [validating, setValidating] = useState(false);
   const [ingesting, setIngesting] = useState(false);
@@ -56,12 +241,23 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    if (isOpen && initialVerdict !== undefined) {
+      setVerdict(initialVerdict);
+    }
+  }, [isOpen, initialVerdict]);
+
   if (!isOpen) return null;
 
   const resetState = () => {
     setFileName('');
     setBase64Data('');
     setPreview(null);
+    setVerdict(null);
+    setCommitMessage(null);
+    setDispatchingAlerts(false);
+    setDispatchResult(null);
+    setDispatchError(null);
     setReplaceExisting(false);
     setErrorMsg(null);
     setValidating(false);
@@ -69,7 +265,7 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
   };
 
   const handleClose = () => {
-    if (ingesting) return;
+    if (ingesting || dispatchingAlerts) return;
     resetState();
     onClose();
   };
@@ -81,6 +277,10 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
     }
     setErrorMsg(null);
     setPreview(null);
+    setVerdict(null);
+    setCommitMessage(null);
+    setDispatchResult(null);
+    setDispatchError(null);
     setReplaceExisting(false);
     setFileName(file.name);
     setValidating(true);
@@ -138,13 +338,54 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
         throw new Error(payload?.error || `Database load failed (HTTP ${res.status}).`);
       }
       const msg = payload.message || `Loaded ${payload.insertedRows} rows for ${payload.saleDate}.`;
-      resetState();
-      onClose();
+      const returnedVerdict: IngestionVerdict = payload.verdict ?? {
+        saleDate: payload.saleDate,
+        elapsedMs: 1,
+        insertedRows: payload.insertedRows ?? preview.stationCount,
+        totalLitres: payload.totalSaleQty ?? preview.totalSaleQty,
+        day1ZeroSaleStations: [],
+        schemeJumps: [],
+        tmMtdMilestones: [],
+        alerts: [],
+      };
+      setCommitMessage(msg);
+      setVerdict(returnedVerdict);
+      setDispatchResult(null);
+      setDispatchError(null);
       onUploadSuccess(payload.saleDate, msg);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setIngesting(false);
+    }
+  };
+
+  const handleDispatchAlertsNow = async () => {
+    if (!verdict || dispatchingAlerts) return;
+    setDispatchingAlerts(true);
+    setDispatchError(null);
+    try {
+      const res = await fetch('/api/alerts/dispatch-now', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-go-gas-email-request': 'authorized-client',
+          'x-go-gas-whatsapp-request': 'authorized-client',
+        },
+        body: JSON.stringify({
+          saleDate: verdict.saleDate,
+          verdict,
+        }),
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload?.error || `Alert dispatch failed (HTTP ${res.status}).`);
+      }
+      setDispatchResult(payload as DispatchNowResponse);
+    } catch (err) {
+      setDispatchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDispatchingAlerts(false);
     }
   };
 
@@ -177,7 +418,18 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
-          {/* Dropzone */}
+          {verdict ? (
+            <IngestionVerdictPanel
+              verdict={verdict}
+              commitMessage={commitMessage}
+              dispatchingAlerts={dispatchingAlerts}
+              dispatchResult={dispatchResult}
+              dispatchError={dispatchError}
+              onDispatchAlertsNow={handleDispatchAlertsNow}
+            />
+          ) : (
+            <>
+              {/* Dropzone */}
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -335,42 +587,67 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
               )}
             </div>
           )}
+            </>
+          )}
         </div>
 
         {/* Footer */}
         <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center justify-end gap-2.5">
-          <button
-            type="button"
-            onClick={handleClose}
-            disabled={ingesting}
-            className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={handleCommitIngest}
-            disabled={
-              !preview ||
-              !preview.loaderConfigured ||
-              ingesting ||
-              (preview.existingDbCount > 0 && !replaceExisting)
-            }
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-500 disabled:bg-slate-400 dark:disabled:bg-slate-800 disabled:text-slate-200 dark:disabled:text-slate-500 text-white transition-colors shadow-xs cursor-pointer disabled:cursor-not-allowed"
-          >
-            {ingesting ? (
-              <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Database className="w-3.5 h-3.5" />
-            )}
-            <span>
-              {ingesting
-                ? 'Committing to PostgreSQL...'
-                : preview
-                ? `Commit ${preview.stationCount} Rows (${preview.saleDate})`
-                : 'Commit to PostgreSQL'}
-            </span>
-          </button>
+          {verdict ? (
+            <>
+              <button
+                type="button"
+                onClick={resetState}
+                disabled={dispatchingAlerts}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              >
+                Upload Another
+              </button>
+              <button
+                type="button"
+                onClick={handleClose}
+                disabled={dispatchingAlerts}
+                className="px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors shadow-xs cursor-pointer"
+              >
+                Done / Close
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handleClose}
+                disabled={ingesting}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleCommitIngest}
+                disabled={
+                  !preview ||
+                  !preview.loaderConfigured ||
+                  ingesting ||
+                  (preview.existingDbCount > 0 && !replaceExisting)
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-500 disabled:bg-slate-400 dark:disabled:bg-slate-800 disabled:text-slate-200 dark:disabled:text-slate-500 text-white transition-colors shadow-xs cursor-pointer disabled:cursor-not-allowed"
+              >
+                {ingesting ? (
+                  <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Database className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {ingesting
+                    ? 'Committing to PostgreSQL...'
+                    : preview
+                    ? `Commit ${preview.stationCount} Rows (${preview.saleDate})`
+                    : 'Commit to PostgreSQL'}
+                </span>
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

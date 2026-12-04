@@ -2,11 +2,24 @@ import http from 'node:http';
 import { Duplex } from 'node:stream';
 import pg from 'pg';
 import nodemailer from 'nodemailer';
+import whatsappWeb from 'whatsapp-web.js';
 import { sharedPgShim, type PgRole } from './pgShim.js';
 
 const USE_SHIM = process.env.E2E_USE_PG_SHIM === '1';
 const IPC_BRIDGE = process.env.E2E_IPC_BRIDGE === '1';
 const MOCK_TRANSPORTS = process.env.E2E_MOCK_TRANSPORTS === '1';
+
+if (MOCK_TRANSPORTS && process.env.WHATSAPP_API_URL && process.env.WHATSAPP_API_TOKEN) {
+  const WaClientProto = (whatsappWeb as any)?.Client?.prototype;
+  if (WaClientProto) {
+    WaClientProto.initialize = async function patchedWaInitialize() {
+      return;
+    };
+    WaClientProto.destroy = async function patchedWaDestroy() {
+      return;
+    };
+  }
+}
 
 function resolveRole(user: unknown): PgRole {
   const u = String(user || '').trim().toLowerCase();

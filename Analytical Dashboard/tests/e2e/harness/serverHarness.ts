@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -94,13 +95,20 @@ export async function startServerHarness(
   ).href;
   const serverEntry = path.join(repoRoot, 'Analytical Dashboard/server.ts');
 
+  const whatsappApiUrl = options.whatsappApiUrl ?? `http://127.0.0.1:${port}/__mock_wa`;
+  const whatsappApiToken = options.whatsappApiToken ?? 'e2e-mock-wa-token';
+  const enableMockWa = Boolean(mockTransports && whatsappApiUrl && whatsappApiToken);
+
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
     PORT: String(port),
     APP_BASE_URL: `http://127.0.0.1:${port}`,
-    WHATSAPP_ENABLED: 'false',
-    WHATSAPP_API_URL: options.whatsappApiUrl ?? `http://127.0.0.1:${port}/__mock_wa`,
-    WHATSAPP_API_TOKEN: options.whatsappApiToken ?? 'e2e-mock-wa-token',
+    WHATSAPP_ENABLED: enableMockWa ? 'true' : 'false',
+    WHATSAPP_API_URL: whatsappApiUrl,
+    WHATSAPP_API_TOKEN: whatsappApiToken,
+    WHATSAPP_RECIPIENT_NUMBERS: process.env.WHATSAPP_RECIPIENT_NUMBERS || '919876543210',
+    WHATSAPP_AUTH_DIRECTORY: path.join(os.tmpdir(), `gogas-e2e-noop-wa-auth-${port}`),
+    WHATSAPP_CHROME_EXECUTABLE_PATH: '',
     DISABLE_HMR: 'true',
     NODE_ENV: options.nodeEnv ?? 'production',
     E2E_USE_PG_SHIM: usePgShim ? '1' : '0',
@@ -177,15 +185,17 @@ export async function startServerHarness(
   });
 
   const timeoutMs = options.startupTimeoutMs ?? 90000;
+  let startupTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     await Promise.race([
       listeningPromise,
-      new Promise<never>((_, reject) =>
-        setTimeout(
+      new Promise<never>((_, reject) => {
+        startupTimer = setTimeout(
           () => reject(new Error(`Timed out waiting for server.ts startup after ${timeoutMs}ms.\nstdout=${stdout.slice(-600)}\nstderr=${stderr.slice(-600)}`)),
           timeoutMs,
-        ),
-      ),
+        );
+        startupTimer.unref?.();
+      }),
     ]);
   } catch (err) {
     try {
@@ -195,6 +205,11 @@ export async function startServerHarness(
     }
     restoreRuntimeArtifacts(snapshot);
     throw err;
+  } finally {
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
   }
 
   const sendIpc = <T = any>(payload: Record<string, any>): Promise<T> => {
@@ -296,6 +311,7 @@ export async function startServerHarness(
   };
 
   const stop = async () => {
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       if (child.connected) {
         child.send({ type: 'shutdown' });
@@ -305,18 +321,23 @@ export async function startServerHarness(
           if (child.exitCode !== null || child.killed) resolve();
           else child.once('exit', () => resolve());
         }),
-        new Promise<void>((resolve) =>
-          setTimeout(() => {
+        new Promise<void>((resolve) => {
+          killTimer = setTimeout(() => {
             try {
               child.kill('SIGKILL');
             } catch {
               // ignore kill error
             }
             resolve();
-          }, 3000),
-        ),
+          }, 3000);
+          killTimer.unref?.();
+        }),
       ]);
     } finally {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       restoreRuntimeArtifacts(snapshot);
       verifyWorkspaceIntegrity(snapshot);
     }

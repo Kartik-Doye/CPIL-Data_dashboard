@@ -29,7 +29,7 @@ import {
 } from './src/engine/analyticsViews.js';
 import { query, queryLoader, isLoaderConfigured, testDbConnection, getDbAuditReport, getDbConnectionDetails } from './src/engine/db.js';
 import { escapeCsvCell } from './src/engine/formatting.js';
-import { StationMonthlySales, StationRecord } from './src/types.js';
+import { StationFieldNote, StationMonthlySales, StationRecord, TmGamificationEntry } from './src/types.js';
 import {
   sendExecutiveBriefing,
   sendWeeklyExecutiveDigest,
@@ -48,8 +48,13 @@ import {
   parseRecipientNumbers,
   buildExecutiveWhatsAppMessage,
   buildTankerDispatchWhatsAppMessage,
+  setWhatsAppInboundHandler,
 } from './src/engine/whatsappService.js';
 import { buildTmPersonalizedWhatsAppBrief } from './src/engine/whatsappBriefing.js';
+import {
+  handleInboundWhatsAppMessage,
+  loadStationFieldNotesForEmail,
+} from './src/engine/whatsappInbound.js';
 import { recommendTanker, parseTankCapacityLitres } from './src/engine/tanker.js';
 import { computeNetworkDowMultipliers, predictStation7dAndDryOut } from './src/engine/stationForecast.js';
 import { analyzeRspElasticity } from './src/engine/rspElasticity.js';
@@ -65,6 +70,29 @@ import {
   scheduleAutoRecommendationWarmup,
   type AiProviderChoice,
 } from './src/engine/recommendationAdvisor.js';
+import { buildRecommendationEvidencePack } from './src/engine/recommendationEvidence.js';
+import {
+  reconcileActionLedger,
+  loadActionLedgerSummary,
+  createPgActionLedgerStore,
+} from './src/engine/actionLedger.js';
+import {
+  computeNetContributionAndCashRisk,
+  type PriorDayPaymentPoint,
+} from './src/engine/unitEconomics.js';
+import { buildMorningStories } from './src/engine/morningStories.js';
+import {
+  computeTmGamification,
+  loadTmRankSnapshotsHistory,
+  mergeTmHistoryWithDerivedTargets,
+  persistTmRankSnapshots,
+  type TmDailyHistoryPoint,
+} from './src/engine/tmGamification.js';
+import {
+  buildIngestionVerdict,
+  loadVerdictContextFromDb,
+  formatIngestionVerdictWhatsApp,
+} from './src/engine/ingestionVerdict.js';
 import {
   loadTmTargetDailyFromFile,
   invalidateTmTargetDailyCache,
@@ -99,60 +127,82 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
-const server = http.createServer(app);
+export const app = express();
+export const server = http.createServer(app);
+const isTestNoAutoStart =
+  process.env.NODE_ENV === 'test' || process.env.GO_GAS_NO_AUTO_LISTEN === 'true';
 
 app.use(express.json({ limit: APP_REQUEST_BODY_LIMIT }));
 app.use(express.urlencoded({ extended: true, limit: APP_REQUEST_BODY_LIMIT }));
-initWhatsAppAutomation(
-  app,
-  server,
-  async () => {
-    const telemetry = await getTelemetryData(true);
-    if (!telemetry) throw new Error('PostgreSQL telemetry is unavailable; the scheduled briefing was not sent.');
-    return buildExecutiveWhatsAppMessage(telemetry);
-  },
-  async () => {
-    try {
-      const tmDirectory = await loadAppSetting<{
-        contacts?: Record<string, string>;
-        autoSendDaily?: boolean;
-        autoOnlyBelowTarget?: boolean;
-      }>('tm_whatsapp_contacts', { contacts: {}, autoSendDaily: false, autoOnlyBelowTarget: true });
-      if (!tmDirectory?.autoSendDaily || !tmDirectory.contacts) return;
 
-      const telemetry = await getTelemetryData(false);
-      if (!telemetry?.all_stations) return;
-      const periodLabel = telemetry.tm_target_meta?.period_label || 'Monthly Daily Target';
-      const tmSummaries = new Map<string, any>(
-        (telemetry.tm_summary || []).map((t: any) => [t.tm, t]),
-      );
+setWhatsAppInboundHandler(async (input) => {
+  const result = await handleInboundWhatsAppMessage(input);
+  if (result.mutatedDb) {
+    runtimeSettings.delete('station_action_tracker');
+    cachedTelemetry = null;
+    lastLoadedTime = 0;
+  }
+  return result;
+});
 
-      for (const [tmName, rawPhone] of Object.entries(tmDirectory.contacts)) {
-        const phones = parseRecipientNumbers(rawPhone);
-        if (phones.length === 0) continue;
-        const summary = tmSummaries.get(tmName);
-        if (
-          tmDirectory.autoOnlyBelowTarget &&
-          summary &&
-          (!summary.daily_target || summary.total_sale_qty >= summary.daily_target)
-        ) {
-          continue;
-        }
-        const brief = buildTmPersonalizedWhatsAppBrief(
-          tmName,
-          telemetry.all_stations,
-          telemetry.date,
-          periodLabel,
+if (!isTestNoAutoStart) {
+  initWhatsAppAutomation(
+    app,
+    server,
+    async () => {
+      const telemetry = await getTelemetryData(true);
+      if (!telemetry) throw new Error('PostgreSQL telemetry is unavailable; the scheduled briefing was not sent.');
+      return buildExecutiveWhatsAppMessage(telemetry);
+    },
+    async () => {
+      try {
+        const tmDirectory = await loadAppSetting<{
+          contacts?: Record<string, string>;
+          autoSendDaily?: boolean;
+          autoOnlyBelowTarget?: boolean;
+        }>('tm_whatsapp_contacts', { contacts: {}, autoSendDaily: false, autoOnlyBelowTarget: true });
+        if (!tmDirectory?.autoSendDaily || !tmDirectory.contacts) return;
+
+        const telemetry = await getTelemetryData(false);
+        if (!telemetry?.all_stations) return;
+        const periodLabel = telemetry.tm_target_meta?.period_label || 'Monthly Daily Target';
+        const tmSummaries = new Map<string, any>(
+          (telemetry.tm_summary || []).map((t: any) => [t.tm, t]),
         );
-        await sendWhatsAppMessage('briefing', brief, [phones[0]]);
-        await new Promise((r) => setTimeout(r, 1500));
+        const gamificationByTm = new Map<string, TmGamificationEntry>(
+          (telemetry.tm_gamification?.entries || []).map((e: TmGamificationEntry) => [
+            e.tm.trim().toLowerCase(),
+            e,
+          ]),
+        );
+
+        for (const [tmName, rawPhone] of Object.entries(tmDirectory.contacts)) {
+          const phones = parseRecipientNumbers(rawPhone);
+          if (phones.length === 0) continue;
+          const summary = tmSummaries.get(tmName);
+          if (
+            tmDirectory.autoOnlyBelowTarget &&
+            summary &&
+            (!summary.daily_target || summary.total_sale_qty >= summary.daily_target)
+          ) {
+            continue;
+          }
+          const brief = buildTmPersonalizedWhatsAppBrief(
+            tmName,
+            telemetry.all_stations,
+            telemetry.date,
+            periodLabel,
+            gamificationByTm.get(tmName.trim().toLowerCase()),
+          );
+          await sendWhatsAppMessage('briefing', brief, [phones[0]]);
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      } catch (err: any) {
+        console.warn(`[TM WHATSAPP AUTO] Post-schedule TM action card dispatch warning: ${err.message}`);
       }
-    } catch (err: any) {
-      console.warn(`[TM WHATSAPP AUTO] Post-schedule TM action card dispatch warning: ${err.message}`);
-    }
-  },
-);
+    },
+  );
+}
 
 let cachedTelemetry: any = null;
 let lastLoadedTime = 0;
@@ -187,7 +237,7 @@ function writeDiskSetting(key: string, value: any): void {
 }
 
 export async function loadAppSetting<T = any>(key: string, defaultValue: T): Promise<T> {
-  if (runtimeSettings.has(key)) {
+  if (key !== 'station_action_tracker' && runtimeSettings.has(key)) {
     return runtimeSettings.get(key) as T;
   }
   try {
@@ -762,7 +812,8 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
       availableDates,
       previousDate,
       tmTargetDaily,
-      stateHistoryRows
+      stateHistoryRows,
+      recent7dStationRows,
     );
   } catch (err: any) {
     console.error('[DATABASE] Critical query failure:', err.message);
@@ -779,7 +830,8 @@ async function processDataset(
   availableDates: string[] = [],
   previousDate: string | null = null,
   tmTargetDaily: TmTargetDailySummary | null = null,
-  stateHistoryRows: Array<{ state: string; date: string; sale_qty: number; nominal_rsp?: number }> = []
+  stateHistoryRows: Array<{ state: string; date: string; sale_qty: number; nominal_rsp?: number }> = [],
+  recent7dStationRows: Array<{ erp_code: string; date: string; sale_qty: number; paytm: number; collection: number }> = [],
 ) {
   const dailyView = getDailyView(stations);
   const statesSummary = getStatePeriodView(stations);
@@ -1226,6 +1278,134 @@ async function processDataset(
         }
       : undefined,
   };
+
+  // R2: Net Contribution ₹ & Cash-in-Hand Risk
+  const priorPaymentPoints: PriorDayPaymentPoint[] = recent7dStationRows
+    .filter((row) => row.date.slice(0, 10) < dailyView.sale_date)
+    .map((row) => ({
+      erp_code: row.erp_code,
+      date: row.date.slice(0, 10),
+      sale_qty: Number(row.sale_qty) || 0,
+      paytm: Number(row.paytm) || 0,
+      collection: Number(row.collection) || 0,
+    }));
+  const unitEconomics = computeNetContributionAndCashRisk(
+    stations,
+    priorPaymentPoints,
+    PRODUCT_CONFIG.analytics,
+  );
+  basePayload.net_contribution = unitEconomics.netContribution;
+  basePayload.cash_risk = unitEconomics.cashRisk;
+
+  // R4: Live TM Gamification (ranks, deltas, streaks, Next Rank Gap, Friday/Monday trophies)
+  const snapshotHistory = await loadTmRankSnapshotsHistory(dailyView.sale_date, 30).catch(() => []);
+  const stationMetaByErp = new Map<string, StationRecord>();
+  for (const st of stations) {
+    stationMetaByErp.set(st.erp_code.trim().toUpperCase(), st);
+  }
+  const derivedByDateTm = new Map<
+    string,
+    { date: string; tm: string; state: string; sale: number; coll: number; paytm: number; targetSum: number }
+  >();
+  for (const row of recent7dStationRows) {
+    const d = row.date.slice(0, 10);
+    if (!d || d >= dailyView.sale_date) continue;
+    const st = stationMetaByErp.get(String(row.erp_code || '').trim().toUpperCase());
+    if (!st || !st.tm || st.tm === 'No TM') continue;
+    const key = `${d}|${st.tm.trim().toLowerCase()}`;
+    const existing = derivedByDateTm.get(key) ?? {
+      date: d,
+      tm: st.tm,
+      state: /elango/i.test(st.tm) ? 'TN' : normalizeStateCode(st.state),
+      sale: 0,
+      coll: 0,
+      paytm: 0,
+      targetSum: 0,
+    };
+    existing.sale += Number(row.sale_qty) || 0;
+    existing.coll += Number(row.collection) || 0;
+    existing.paytm += Number(row.paytm) || 0;
+    existing.targetSum += Number(st.daily_target) || 0;
+    derivedByDateTm.set(key, existing);
+  }
+  const tmTotalTargetsNormalized = new Map<string, number>();
+  if (tmTargetDaily?.tmTotalDailyTargets) {
+    for (const [tmNameKey, val] of Object.entries(tmTargetDaily.tmTotalDailyTargets)) {
+      const clean = tmNameKey.trim().toLowerCase();
+      if (clean && val > 0) tmTotalTargetsNormalized.set(clean, val);
+    }
+  }
+  const derivedHistoryPoints: TmDailyHistoryPoint[] = [];
+  for (const agg of derivedByDateTm.values()) {
+    const tmDailyTgt =
+      tmTargetDaily?.tmTotalDailyTargets?.[agg.tm] ||
+      tmTotalTargetsNormalized.get(agg.tm.trim().toLowerCase()) ||
+      agg.targetSum;
+    derivedHistoryPoints.push({
+      date: agg.date,
+      tm: agg.tm,
+      state: agg.state,
+      total_sale_qty: Number(agg.sale.toFixed(2)),
+      daily_target: Number(tmDailyTgt.toFixed(2)),
+      efficiency_pct: tmDailyTgt > 0 ? Number(((agg.sale / tmDailyTgt) * 100).toFixed(1)) : 0,
+      digital_pct: agg.coll > 0 ? Number(((agg.paytm / agg.coll) * 100).toFixed(1)) : 0,
+    });
+  }
+  const combinedTmHistory = mergeTmHistoryWithDerivedTargets(snapshotHistory, derivedHistoryPoints);
+  const tmGamification = computeTmGamification({
+    currentTms: tmSummary,
+    dailyTmHistory: combinedTmHistory,
+    allStations: stations,
+    asOfDate: dailyView.sale_date,
+    previousDate,
+  });
+  const gamificationByTm = new Map(
+    tmGamification.entries.map((entry) => [entry.tm.trim().toLowerCase(), entry]),
+  );
+  for (const tmRow of tmSummary) {
+    const entry = gamificationByTm.get(tmRow.tm.trim().toLowerCase());
+    if (entry) {
+      tmRow.primary_state = entry.primaryState;
+      tmRow.rank = entry.rank;
+      tmRow.rank_delta = entry.rankDelta;
+      tmRow.rank_delta_label = entry.rankDeltaLabel;
+      tmRow.streak_days = entry.streakDays;
+      tmRow.next_rank_gap_litres = entry.nextRankGapLitres;
+      tmRow.next_rank_gap_label = entry.nextRankGapLabel;
+    } else if (/elango/i.test(tmRow.tm)) {
+      tmRow.primary_state = 'TN';
+    }
+  }
+  basePayload.tm_gamification = tmGamification;
+  void persistTmRankSnapshots(dailyView.sale_date, tmGamification.entries).catch(() => {});
+
+  // R3: Recent Station Field Notes (WhatsApp 1 / 2 replies)
+  const noteDates = [dailyView.sale_date, ...(previousDate ? [previousDate] : [])];
+  const recentFieldNotes = await loadStationFieldNotesForEmail(noteDates).catch(() => [] as StationFieldNote[]);
+  basePayload.recent_field_notes = recentFieldNotes;
+  if (recentFieldNotes.length > 0) {
+    const notesByErp = new Map<string, StationFieldNote[]>();
+    for (const note of recentFieldNotes) {
+      const code = (note.erp_code || '').trim().toUpperCase();
+      if (!code) continue;
+      const list = notesByErp.get(code) ?? [];
+      list.push(note);
+      notesByErp.set(code, list);
+    }
+    for (const st of stations) {
+      const notes = notesByErp.get(st.erp_code.trim().toUpperCase());
+      if (notes && notes.length > 0) {
+        st.latest_field_notes = notes;
+      }
+    }
+  }
+
+  // R1: Action Memory & Accountability Ledger summary
+  basePayload.action_ledger = await loadActionLedgerSummary(dailyView.sale_date).catch(() => undefined);
+
+  // R2: 60-Second Morning Stories (computed AFTER tm_gamification & cash_risk)
+  basePayload.morning_stories = buildMorningStories(basePayload, unitEconomics);
+
   basePayload.weekly_digest = computeWeeklyExecutiveDigest(basePayload);
   return basePayload;
 }
@@ -1235,13 +1415,60 @@ async function processDataset(
 const telemetryInFlight = new Map<string, Promise<any>>();
 let lastLoggedDbVerificationKey = '';
 
-async function getTelemetryData(forceRefresh = false, requestedDate?: string) {
+export async function getTelemetryData(forceRefresh = false, requestedDate?: string) {
   const key = `${forceRefresh ? 'r' : 'c'}:${requestedDate || ''}`;
   const existing = telemetryInFlight.get(key) || (!forceRefresh ? telemetryInFlight.get(`r:${requestedDate || ''}`) : undefined);
   if (existing) return existing;
   const task = getTelemetryDataUncoalesced(forceRefresh, requestedDate).finally(() => {
     if (telemetryInFlight.get(key) === task) telemetryInFlight.delete(key);
   });
+  telemetryInFlight.set(key, task);
+  return task;
+}
+
+export function schedulePostIngestRefresh(
+  saleDate: string,
+  refreshRunner?: (targetDate: string) => Promise<any>,
+): Promise<any> {
+  const key = `r:${saleDate}`;
+  const runner =
+    refreshRunner ??
+    (async (targetDate: string) => {
+      const freshTelemetry = await getTelemetryDataUncoalesced(true, targetDate);
+      if (freshTelemetry) {
+        try {
+          const evidencePack = buildRecommendationEvidencePack(freshTelemetry);
+          const p1Recommendations = evidencePack.baseline_recommendations.filter((r) =>
+            String(r.priority || '').trim().toUpperCase().startsWith('P1'),
+          );
+          const reconciled = await reconcileActionLedger({
+            saleDate: targetDate,
+            p1Recommendations,
+            stationRows: freshTelemetry.all_stations || [],
+            tmRows: freshTelemetry.tm_summary || [],
+            store: createPgActionLedgerStore(),
+          });
+          freshTelemetry.action_ledger = reconciled.bannerSummary;
+        } catch (ledgerErr: any) {
+          console.warn(`[ACTION LEDGER] Post-ingest reconciliation warning: ${ledgerErr.message}`);
+        }
+        scheduleAutoRecommendationWarmup(freshTelemetry, true);
+      }
+      return freshTelemetry;
+    });
+
+  const task = new Promise<void>((resolve) => setImmediate(resolve))
+    .then(() => runner(saleDate))
+    .catch((err: any) => {
+      console.warn(`[POST-INGEST REFRESH] Background telemetry refresh warning: ${err?.message || err}`);
+      return null;
+    })
+    .finally(() => {
+      if (telemetryInFlight.get(key) === task) {
+        telemetryInFlight.delete(key);
+      }
+    });
+
   telemetryInFlight.set(key, task);
   return task;
 }
@@ -1721,6 +1948,12 @@ app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
     }>('tm_whatsapp_contacts', { contacts: {}, autoSendDaily: false, autoOnlyBelowTarget: true });
 
     const { tm, phone, batchMode } = req.body || {};
+    const gamificationByTm = new Map<string, TmGamificationEntry>(
+      (telemetry.tm_gamification?.entries || []).map((e: TmGamificationEntry) => [
+        e.tm.trim().toLowerCase(),
+        e,
+      ]),
+    );
     if (batchMode === 'below_target' || batchMode === 'all_mapped') {
       const tmSummaries = new Map<string, any>(
         (telemetry.tm_summary || []).map((t: any) => [t.tm, t]),
@@ -1745,7 +1978,13 @@ app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
       for (const [tmName, targetPhone] of entries) {
         const parsed = parseRecipientNumbers(targetPhone);
         if (parsed.length === 0) continue;
-        const brief = buildTmPersonalizedWhatsAppBrief(tmName, telemetry.all_stations, telemetry.date, periodLabel);
+        const brief = buildTmPersonalizedWhatsAppBrief(
+          tmName,
+          telemetry.all_stations,
+          telemetry.date,
+          periodLabel,
+          gamificationByTm.get(tmName.trim().toLowerCase()),
+        );
         await sendWhatsAppMessage('briefing', brief, [parsed[0]]);
         sentCount++;
         if (sentCount < entries.length) {
@@ -1775,7 +2014,13 @@ app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
       return;
     }
 
-    const brief = buildTmPersonalizedWhatsAppBrief(tmName, telemetry.all_stations, telemetry.date, periodLabel);
+    const brief = buildTmPersonalizedWhatsAppBrief(
+      tmName,
+      telemetry.all_stations,
+      telemetry.date,
+      periodLabel,
+      gamificationByTm.get(tmName.trim().toLowerCase()),
+    );
     const result = await sendWhatsAppMessage('briefing', brief, [parsedPhones[0]]);
     lastWhatsAppSentAt = Date.now();
     res.json({
@@ -1812,36 +2057,204 @@ app.post('/api/sales/preview', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/sales/ingest', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Sales workbook ingestion is only available from this computer.' });
+export interface SalesIngestRouteDeps {
+  ingestWorkbook?: typeof ingestSalesWorkbookBuffer;
+  loadVerdictContext?: typeof loadVerdictContextFromDb;
+  loadTmTargets?: typeof loadTmTargetDailyFromFile;
+  scheduleRefresh?: (saleDate: string) => Promise<any> | void;
+}
+
+export function createSalesIngestHandler(deps: SalesIngestRouteDeps = {}) {
+  const ingestWorkbook = deps.ingestWorkbook ?? ingestSalesWorkbookBuffer;
+  const loadVerdictContext = deps.loadVerdictContext ?? loadVerdictContextFromDb;
+  const loadTmTargets = deps.loadTmTargets ?? loadTmTargetDailyFromFile;
+  const scheduleRefresh = deps.scheduleRefresh ?? ((saleDate: string) => schedulePostIngestRefresh(saleDate));
+
+  return async (req: Request, res: Response) => {
+    if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
+      res.status(403).json({ error: 'Sales workbook ingestion is only available from this computer.' });
+      return;
+    }
+    try {
+      const startedAtMs = Date.now();
+      const { fileName, base64Data, replaceExisting } = req.body || {};
+      if (!base64Data || typeof base64Data !== 'string') {
+        res.status(400).json({ error: 'Missing Excel file payload.' });
+        return;
+      }
+      const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      const result = await ingestWorkbook(
+        buffer,
+        String(fileName || 'sale.xlsx'),
+        Boolean(replaceExisting),
+        { startedAtMs },
+      );
+
+      // Compute <5s Instant Ingestion Verdict with PG prior-day + MTD context (zero forecast/Gemini blocking)
+      const [verdictCtx, tmTargetDaily] = await Promise.all([
+        loadVerdictContext(result.saleDate).catch(() => ({ priorRows: [], mtdByErp: {} })),
+        loadTmTargets(path.resolve(__dirname, '..', 'TM Target Daily.xlsx')).catch(() => null),
+      ]);
+      const tmMonthlyTargets: Record<string, number> = {};
+      if (tmTargetDaily) {
+        for (const [tmKey, hist] of Object.entries(tmTargetDaily.tmHistoryByTm || {})) {
+          if (hist.monthlyTarget > 0) tmMonthlyTargets[tmKey] = hist.monthlyTarget;
+        }
+        const yr = Number(result.saleDate.slice(0, 4)) || 2026;
+        const mo = Number(result.saleDate.slice(5, 7)) || 11;
+        const daysInMo = new Date(Date.UTC(yr, mo, 0)).getUTCDate() || 30;
+        for (const [tmKey, dailyTgt] of Object.entries(tmTargetDaily.tmTotalDailyTargets || {})) {
+          if (!tmMonthlyTargets[tmKey] && dailyTgt > 0) {
+            tmMonthlyTargets[tmKey] = Number((dailyTgt * daysInMo).toFixed(2));
+          }
+        }
+      }
+      const verdict = buildIngestionVerdict({
+        saleDate: result.saleDate,
+        insertedRows: result.insertedRows,
+        totalSaleQty: result.totalSaleQty,
+        currentRows: result.rows.map((r) => ({
+          ...r,
+          daily_target: tmTargetDaily?.stationTargetsByErp?.[r.erp_code.trim().toUpperCase()],
+        })),
+        priorRows: verdictCtx.priorRows,
+        mtdByErp: verdictCtx.mtdByErp,
+        tmTargets: tmMonthlyTargets,
+        startedAtMs,
+      });
+
+      cachedTelemetry = null;
+      lastLoadedTime = 0;
+      // Trigger non-blocking background telemetry + forecast + action ledger + Gemini warmup
+      // shared in telemetryInFlight so subsequent GET /api/telemetry awaits it cleanly.
+      void scheduleRefresh(result.saleDate);
+
+      // Stamp total HTTP processing time immediately before res.json
+      verdict.elapsedMs = Math.max(1, Date.now() - startedAtMs);
+
+      res.json({
+        ...result,
+        verdict,
+        telemetryRefreshPending: true,
+        message: `Successfully loaded ${result.insertedRows} station records for ${result.saleDate} (${Math.round(result.totalSaleQty).toLocaleString('en-IN')} L).`,
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  };
+}
+
+app.post('/api/sales/ingest', createSalesIngestHandler());
+
+app.post('/api/alerts/dispatch-now', async (req: Request, res: Response) => {
+  if (
+    !isDispatchAuthorized(req, 'x-go-gas-email-request') &&
+    !isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')
+  ) {
+    res.status(403).json({ error: 'Instant alert dispatch is only available from this computer.' });
     return;
   }
   try {
-    const { fileName, base64Data, replaceExisting } = req.body || {};
-    if (!base64Data || typeof base64Data !== 'string') {
-      res.status(400).json({ error: 'Missing Excel file payload.' });
+    const requestedDate =
+      typeof req.body?.saleDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.saleDate)
+        ? req.body.saleDate
+        : undefined;
+    const telemetry = await getTelemetryData(false, requestedDate);
+    if (!telemetry) {
+      res.status(503).json({ error: 'PostgreSQL telemetry is unavailable.' });
       return;
     }
-    const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
-    const buffer = Buffer.from(cleanBase64, 'base64');
-    const result = await ingestSalesWorkbookBuffer(
-      buffer,
-      String(fileName || 'sale.xlsx'),
-      Boolean(replaceExisting),
-    );
-    cachedTelemetry = null;
-    lastLoadedTime = 0;
-    const freshTelemetry = await getTelemetryData(true);
-    if (freshTelemetry) {
-      scheduleAutoRecommendationWarmup(freshTelemetry, true);
-    }
+
+    const verdictPayload =
+      req.body?.verdict && typeof req.body.verdict === 'object' ? req.body.verdict : null;
+
+    const dispatchWhatsApp = async () => {
+      const waStatus = getWhatsAppStatus();
+      if (!waStatus.enabled) {
+        return { ok: false, status: 'disabled', message: 'WhatsApp sending is disabled in .env.' };
+      }
+      if (!waStatus.connected) {
+        return {
+          ok: false,
+          status: 'disconnected',
+          message: 'WhatsApp Web is not connected. Pair WhatsApp or configure gateway to dispatch.',
+        };
+      }
+      const waMessage = verdictPayload
+        ? formatIngestionVerdictWhatsApp(verdictPayload)
+        : buildExecutiveWhatsAppMessage(telemetry);
+      const waResult = await sendWhatsAppMessage('briefing', waMessage);
+      lastWhatsAppSentAt = Date.now();
+      return {
+        ok: true,
+        status: 'sent',
+        message: waResult.message,
+        recipientCount: waResult.recipientCount,
+      };
+    };
+
+    const dispatchEmail = async () => {
+      if (!isEmailConfigured()) {
+        return {
+          ok: false,
+          status: 'unconfigured',
+          message: 'Gmail reporting is not configured.',
+        };
+      }
+      const emailResult = await sendExecutiveBriefing(telemetry);
+      lastEmailSentAt = Date.now();
+      const ccSuffix = emailResult.ccCount ? ` (+ ${emailResult.ccCount} CC)` : '';
+      return {
+        ok: true,
+        status: 'sent',
+        message: `Executive briefing sent to ${emailResult.recipientCount} recipient(s)${ccSuffix}.`,
+        recipientCount: emailResult.recipientCount,
+        ccCount: emailResult.ccCount,
+      };
+    };
+
+    const [waSettled, emailSettled] = await Promise.allSettled([dispatchWhatsApp(), dispatchEmail()]);
+
+    const whatsapp =
+      waSettled.status === 'fulfilled'
+        ? waSettled.value
+        : {
+            ok: false,
+            status: 'error',
+            message: waSettled.reason instanceof Error ? waSettled.reason.message : String(waSettled.reason),
+          };
+    const email =
+      emailSettled.status === 'fulfilled'
+        ? emailSettled.value
+        : {
+            ok: false,
+            status: 'error',
+            message:
+              emailSettled.reason instanceof Error ? emailSettled.reason.message : String(emailSettled.reason),
+          };
+
     res.json({
-      ...result,
-      message: `Successfully loaded ${result.insertedRows} station records for ${result.saleDate} (${Math.round(result.totalSaleQty).toLocaleString('en-IN')} L).`,
+      success: Boolean(whatsapp.ok || email.ok),
+      saleDate: telemetry.date,
+      whatsapp,
+      email,
     });
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/action-ledger', async (req: Request, res: Response) => {
+  try {
+    const requestedDate =
+      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : cachedTelemetry?.date;
+    const summary = await loadActionLedgerSummary(requestedDate);
+    res.json(summary);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -2354,6 +2767,91 @@ app.get('/api/station/:erpCode/history', async (req: Request, res: Response) => 
       ORDER BY sale_date ASC
     `, [erpCode]);
 
+    let fieldNotes: StationFieldNote[] = [];
+    try {
+      const noteRows = await query<{
+        id: number;
+        note_date: string;
+        erp_code: string;
+        station_name: string | null;
+        tm: string | null;
+        sender_phone: string;
+        sender_role: string;
+        command_type: '1' | '2' | 'MY';
+        action_status: string | null;
+        reason_text: string | null;
+        created_at: string;
+      }>(
+        `SELECT
+           id,
+           note_date::text AS note_date,
+           erp_code,
+           station_name,
+           tm,
+           sender_phone,
+           sender_role,
+           command_type,
+           action_status,
+           reason_text,
+           created_at::text AS created_at
+         FROM public.station_field_notes
+         WHERE UPPER(TRIM(erp_code)) = UPPER(TRIM($1))
+         ORDER BY note_date DESC, created_at DESC
+         LIMIT 25`,
+        [erpCode],
+      );
+      fieldNotes = noteRows.map((n) => ({
+        id: n.id,
+        note_date: String(n.note_date || '').slice(0, 10),
+        erp_code: n.erp_code,
+        station_name: n.station_name,
+        tm: n.tm,
+        sender_phone: n.sender_phone,
+        sender_role: n.sender_role,
+        command_type: n.command_type,
+        action_status: n.action_status,
+        reason_text: n.reason_text,
+        created_at: n.created_at,
+      }));
+    } catch {
+      fieldNotes = [];
+    }
+
+    let latestAction: StationActionRecord | null = null;
+    try {
+      const actionStore = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>(
+        'station_action_tracker',
+        {},
+      );
+      const upperCode = erpCode.toUpperCase();
+      const sortedActionDates = Object.keys(actionStore || {}).sort().reverse();
+      const preferredDate =
+        cachedTelemetry?.date && actionStore?.[cachedTelemetry.date]
+          ? cachedTelemetry.date
+          : sortedActionDates[0];
+      if (preferredDate && actionStore?.[preferredDate]) {
+        const direct =
+          actionStore[preferredDate][erpCode] ??
+          Object.entries(actionStore[preferredDate]).find(
+            ([k]) => k.trim().toUpperCase() === upperCode,
+          )?.[1];
+        if (direct) latestAction = direct;
+      }
+      if (!latestAction) {
+        for (const d of sortedActionDates) {
+          const found = Object.entries(actionStore[d] || {}).find(
+            ([k]) => k.trim().toUpperCase() === upperCode,
+          )?.[1];
+          if (found) {
+            latestAction = found;
+            break;
+          }
+        }
+      }
+    } catch {
+      latestAction = null;
+    }
+
     res.json({
       erp_code: erpCode,
       history: rows.map((r) => ({
@@ -2367,6 +2865,8 @@ app.get('/api/station/:erpCode/history', async (req: Request, res: Response) => 
         free_sale_litres: Number(r.free_sale_litres) || 0,
         remark: r.remark || '',
       })),
+      field_notes: fieldNotes,
+      latest_action: latestAction,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2782,4 +3282,6 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!isTestNoAutoStart) {
+  void startServer();
+}
