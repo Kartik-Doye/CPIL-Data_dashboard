@@ -9,6 +9,7 @@ import ExcelJS from 'exceljs';
 import {
   findEnvFiles,
   getRepoRoot,
+  restoreRuntimeArtifacts,
   snapshotWorkspaceIntegrity,
   verifyWorkspaceIntegrity,
   type WorkspaceIntegritySnapshot,
@@ -73,7 +74,10 @@ after(async () => {
     await sharedServer.stop();
     sharedServer = null;
   }
-  if (rootSnapshot) verifyWorkspaceIntegrity(rootSnapshot);
+  if (rootSnapshot) {
+    restoreRuntimeArtifacts(rootSnapshot);
+    verifyWorkspaceIntegrity(rootSnapshot);
+  }
 });
 
 describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {

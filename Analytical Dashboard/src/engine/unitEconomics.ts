@@ -30,6 +30,24 @@ export interface UnitEconomicsResult {
   cashRisk: CashRiskSummary;
 }
 
+function finiteNonNeg(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function finiteNum(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function resolveFiniteCollection(netTotalVal: unknown, collectionVal: unknown): number {
+  const net = Number(netTotalVal);
+  if (Number.isFinite(net) && net > 0) return net;
+  const coll = Number(collectionVal);
+  if (Number.isFinite(coll) && coll > 0) return coll;
+  return 0;
+}
+
 function round2(val: number): number {
   if (!Number.isFinite(val)) return 0;
   return Number(val.toFixed(2));
@@ -118,7 +136,17 @@ export function computeNetContributionAndCashRisk(
   const netItems: NetContributionStationItem[] = [];
 
   for (const s of stations) {
-    const saleQty = Math.max(0, Number(s.sale_qty) || 0);
+    const saleQty = finiteNonNeg(s.sale_qty);
+    if (s.sale_qty !== undefined && s.sale_qty !== null && !Number.isFinite(Number(s.sale_qty))) {
+      netFlags.push({
+        field: 'sale_qty',
+        scope: 'station',
+        erp_code: s.erp_code,
+        alds_name: s.alds_name,
+        reason: 'Station sale_qty is non-finite (Infinity or NaN).',
+        impact: 'Treated as 0 L rather than propagating non-finite values into Net Contribution.',
+      });
+    }
     const typeKey = (s.type || '').trim().toUpperCase();
     const hasExplicitTypeMargin = Boolean(
       hasMarginConfig &&
@@ -145,7 +173,7 @@ export function computeNetContributionAndCashRisk(
       });
     }
 
-    if (saleQty > 0 && !(Number(s.new_rate) > 0) && !(Number(s.erp_rate) > 0)) {
+    if (saleQty > 0 && finiteNonNeg(s.new_rate) <= 0 && finiteNonNeg(s.erp_rate) <= 0) {
       netFlags.push({
         field: 'new_rate_or_erp_rate',
         scope: 'station',
@@ -157,13 +185,25 @@ export function computeNetContributionAndCashRisk(
     }
 
     const grossMarginRs = round2(saleQty * marginPerL);
-    const schemeRs = Math.max(0, Number(s.scheme) || 0);
-    const diffRs = Number(s.diff) || 0;
-    const freeSaleRs = Math.max(0, Number(s.free_sale_rupees) || 0);
+    const schemeRs = finiteNonNeg(s.scheme);
+    const diffRs = finiteNum(s.diff);
+    const freeSaleRs = finiteNonNeg(s.free_sale_rupees);
     const netContribRs = round2(grossMarginRs - schemeRs - diffRs - freeSaleRs);
     const netContribPerL = saleQty > 0 ? round2(netContribRs / saleQty) : 0;
-    const schemeHoVariance = hasAnyHoScheme
-      ? round2(schemeRs - Math.max(0, Number(s.scheme_as_per_ho) || 0))
+    const hoSchemeVal = finiteNonNeg(s.scheme_as_per_ho);
+    const hasStationHoScheme = hoSchemeVal > 0;
+    if (hasAnyHoScheme && schemeRs > 0 && !hasStationHoScheme) {
+      netFlags.push({
+        field: 'scheme_as_per_ho',
+        scope: 'station',
+        erp_code: s.erp_code,
+        alds_name: s.alds_name,
+        reason: 'Station has positive scheme discount while scheme_as_per_ho is zero/missing.',
+        impact: 'scheme_ho_variance_rs reported as null for this station.',
+      });
+    }
+    const schemeHoVariance = hasStationHoScheme
+      ? round2(schemeRs - hoSchemeVal)
       : null;
 
     totalSaleLitres += saleQty;
@@ -260,8 +300,8 @@ export function computeNetContributionAndCashRisk(
   const flaggedStations: CashRiskStationItem[] = [];
 
   for (const s of stations) {
-    const netTotal = Math.max(0, Number(s.net_total_collection) || Number(s.collection) || 0);
-    const paytm = Math.max(0, Number(s.paytm) || 0);
+    const netTotal = resolveFiniteCollection(s.net_total_collection, s.collection);
+    const paytm = finiteNonNeg(s.paytm);
     const rawCash = Number(s.net_cash_collection);
 
     let cash = 0;
@@ -279,6 +319,16 @@ export function computeNetContributionAndCashRisk(
       });
     } else if (Number.isFinite(rawCash) && rawCash > 0) {
       cash = rawCash;
+      if (paytm === 0 && netTotal > cash + 1) {
+        cashFlags.push({
+          field: 'paytm',
+          scope: 'station',
+          erp_code: s.erp_code,
+          alds_name: s.alds_name,
+          reason: `paytm is zero while net_total_collection (₹${round2(netTotal)}) exceeds net_cash_collection (₹${round2(cash)}) by ₹${round2(netTotal - cash)}.`,
+          impact: 'Unexplained non-cash collection gap is not attributed to Paytm without digital settlement data.',
+        });
+      }
     } else if (paytm > 0 && netTotal > paytm + 1) {
       cash = round2(netTotal - paytm);
       cashFlags.push({
@@ -298,7 +348,7 @@ export function computeNetContributionAndCashRisk(
 
     const codeKey = (s.erp_code || '').trim().toUpperCase();
     const priorRowsForStation = (priorIndex.get(codeKey) || []).filter((r) => {
-      const rowColl = Number(r.net_total_collection) || Number(r.collection) || 0;
+      const rowColl = resolveFiniteCollection(r.net_total_collection, r.collection);
       const beforeDate = !s.sale_date || !r.date || r.date < s.sale_date;
       return beforeDate && rowColl > 0;
     });
@@ -308,8 +358,8 @@ export function computeNetContributionAndCashRisk(
       let priorPaytmSum = 0;
       let priorCollSum = 0;
       for (const r of priorRowsForStation) {
-        priorPaytmSum += Math.max(0, Number(r.paytm) || 0);
-        priorCollSum += Math.max(0, Number(r.net_total_collection) || Number(r.collection) || 0);
+        priorPaytmSum += finiteNonNeg(r.paytm);
+        priorCollSum += resolveFiniteCollection(r.net_total_collection, r.collection);
       }
       prior7dDigitalPct = priorCollSum > 0 ? round1((priorPaytmSum / priorCollSum) * 100) : digitalPct;
     } else if (
@@ -326,7 +376,7 @@ export function computeNetContributionAndCashRisk(
     }
 
     const cashSpikePct = hasPaymentSplit ? round1(prior7dDigitalPct - digitalPct) : 0;
-    const collectionCheck = round2(Number(s.collection_check) || 0);
+    const collectionCheck = round2(finiteNum(s.collection_check));
 
     totalCollectionRs += netTotal;
     totalDigitalRs += paytm;

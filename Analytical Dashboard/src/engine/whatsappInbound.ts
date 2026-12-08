@@ -388,11 +388,17 @@ function isLikelyStandaloneErpCodeToken(token: string): boolean {
   return /^[A-Z]{2,6}\d{1,6}[A-Z0-9_-]*$/.test(token);
 }
 
+const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+
+function stripAsciiControlChars(raw: string): string {
+  return raw.replace(CONTROL_CHARS_RE, '');
+}
+
 export function parseInboundCommand(
   rawText: string,
   knownErpCodes?: string[],
 ): ParsedInboundCommand {
-  const trimmed = String(rawText ?? '').trim();
+  const trimmed = stripAsciiControlChars(String(rawText ?? '')).trim();
   if (!trimmed) {
     return { type: 'UNKNOWN', raw: '' };
   }
@@ -1049,7 +1055,7 @@ export async function handleInboundWhatsAppMessage(input: {
   const now = input.now ?? new Date();
   const receivedAt = now.toISOString();
   const fromPhone = String(input.fromPhone ?? '').trim();
-  const rawBody = String(input.body ?? '').trim();
+  const rawBody = stripAsciiControlChars(String(input.body ?? '')).trim();
   const deps = input.deps ?? {};
 
   const logAudit = async (entry: InboundAuditLogInput) => {
@@ -1234,7 +1240,7 @@ export async function handleInboundWhatsAppMessage(input: {
       `Time: ${istLabel}`,
     ].join('\n');
   } else {
-    const cleanReason = command.reason.trim().slice(0, 500);
+    const cleanReason = stripAsciiControlChars(command.reason).trim().slice(0, 500);
     const preservedStatus: StationActionStatus =
       existingAction?.status && existingAction.status !== 'Open' ? existingAction.status : 'Open';
     const actionNote = `[${auth.name}] ${cleanReason}`.slice(0, 200);

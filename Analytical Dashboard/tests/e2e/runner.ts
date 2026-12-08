@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 type RunnerMode = 'self' | 'all';
-type TierOption = '1' | '2' | '3' | '4' | 'all';
+type TierOption = '1' | '2' | '3' | '4' | '5' | 'all';
 
 function parseArgs(argv: string[]): { mode: RunnerMode; tier: TierOption; live: boolean } {
   let mode: RunnerMode = 'all';
@@ -17,6 +17,7 @@ function parseArgs(argv: string[]): { mode: RunnerMode; tier: TierOption; live: 
     else if (arg === '--tier=2') tier = '2';
     else if (arg === '--tier=3') tier = '3';
     else if (arg === '--tier=4') tier = '4';
+    else if (arg === '--tier=5') tier = '5';
     else if (arg === '--tier=all') tier = 'all';
     else if (arg === '--live') live = true;
   }
@@ -41,6 +42,7 @@ async function main() {
         path.join(e2eDir, 'tier2_boundaries.e2e.test.ts'),
         path.join(e2eDir, 'tier3_cross_feature.e2e.test.ts'),
         path.join(e2eDir, 'tier4_scenarios.e2e.test.ts'),
+        path.join(e2eDir, 'tier5_adversarial.e2e.test.ts'),
       );
     } else if (tier === '1') {
       files.push(path.join(e2eDir, 'tier1_features.e2e.test.ts'));
@@ -50,6 +52,8 @@ async function main() {
       files.push(path.join(e2eDir, 'tier3_cross_feature.e2e.test.ts'));
     } else if (tier === '4') {
       files.push(path.join(e2eDir, 'tier4_scenarios.e2e.test.ts'));
+    } else if (tier === '5') {
+      files.push(path.join(e2eDir, 'tier5_adversarial.e2e.test.ts'));
     }
   }
 

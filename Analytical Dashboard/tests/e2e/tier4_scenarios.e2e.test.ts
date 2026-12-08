@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 import {
   getRepoRoot,
+  restoreRuntimeArtifacts,
   snapshotWorkspaceIntegrity,
   verifyWorkspaceIntegrity,
   type WorkspaceIntegritySnapshot,
@@ -37,7 +38,10 @@ before(() => {
 });
 
 after(() => {
-  if (rootSnapshot) verifyWorkspaceIntegrity(rootSnapshot);
+  if (rootSnapshot) {
+    restoreRuntimeArtifacts(rootSnapshot);
+    verifyWorkspaceIntegrity(rootSnapshot);
+  }
 });
 
 describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
@@ -77,10 +81,23 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
         tel.action_ledger.closedRecoveredLitres >= 1100,
         `Expected closedRecoveredLitres >= 1100, got ${tel.action_ledger.closedRecoveredLitres}`,
       );
+      const z001Closed = (tel.action_ledger.items || []).find(
+        (item: any) => item.erp_code === 'Z001' && item.status === 'CLOSED',
+      );
+      assert.ok(z001Closed, 'Expected Z001 P1 incident to transition to CLOSED on Day 3');
+      assert.ok(
+        z001Closed.recovered_litres >= 1100,
+        `Expected Z001 recovered_litres >= 1100, got ${z001Closed.recovered_litres}`,
+      );
 
       const bannerHtml = renderToStaticMarkup(React.createElement(Banner, { summary: tel.action_ledger }));
-      assert.match(bannerHtml, /1,100|1100/);
+      const formattedTotalLitres = Math.round(tel.action_ledger.closedRecoveredLitres).toLocaleString('en-IN');
+      assert.ok(
+        bannerHtml.includes(formattedTotalLitres),
+        `Expected banner HTML to display total recovered litres (${formattedTotalLitres}), got: ${bannerHtml.slice(0, 400)}`,
+      );
       assert.match(bannerHtml, /Closed/i);
+      assert.match(bannerHtml, /Ignored/i);
       assert.ok(typeof reconcile === 'function');
       assert.ok(typeof computeGam === 'function');
     } finally {

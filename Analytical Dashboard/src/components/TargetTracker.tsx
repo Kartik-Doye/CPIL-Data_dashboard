@@ -151,7 +151,10 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
   ) => {
     void fetch('/api/settings/benchmarks', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-go-gas-email-request': 'authorized-client',
+      },
       body: JSON.stringify({ tmTargets: nextTmTargets, stationTargets: nextStationTargets }),
     }).catch(() => {});
   };
@@ -162,7 +165,10 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
     try {
       const res = await fetch('/api/settings/benchmarks', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-go-gas-email-request': 'authorized-client',
+        },
         body: JSON.stringify({ resetToExcel: true }),
       });
       if (res.ok) {

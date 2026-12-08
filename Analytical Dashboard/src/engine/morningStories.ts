@@ -8,6 +8,9 @@ import productConfig from '../../../product-config.json';
 import { fmtCurrency, fmtPct, fmtQty } from './formatting.js';
 
 function resolveDoDDelta(station: StationRecord, operatingDate: string): number | null {
+  if (!Number.isFinite(station.sale_qty)) {
+    return null;
+  }
   if (typeof station.dod_delta_qty === 'number' && Number.isFinite(station.dod_delta_qty)) {
     return station.dod_delta_qty;
   }
@@ -28,8 +31,13 @@ function resolveDoDDelta(station: StationRecord, operatingDate: string): number 
 }
 
 function buildRecordBreakerCard(telemetry: ExecutiveTelemetry): MorningStoryCard {
-  const activeStations = (telemetry.all_stations || []).filter((s) => s.sale_qty > 0);
-  if (activeStations.length === 0 && !(telemetry.top_performing_stations?.length)) {
+  const activeStations = (telemetry.all_stations || []).filter(
+    (s) => Number.isFinite(s.sale_qty) && s.sale_qty > 0,
+  );
+  const activeTopPerforming = (telemetry.top_performing_stations || []).filter(
+    (s) => Number.isFinite(s.sale_qty) && s.sale_qty > 0,
+  );
+  if (activeStations.length === 0 && activeTopPerforming.length === 0) {
     return {
       id: 'story-record_breaker',
       category: 'record_breaker',
@@ -84,7 +92,7 @@ function buildRecordBreakerCard(telemetry: ExecutiveTelemetry): MorningStoryCard
   const topStation =
     targetBeats[0] ??
     [...activeStations].sort((a, b) => b.sale_qty - a.sale_qty)[0] ??
-    telemetry.top_performing_stations[0];
+    activeTopPerforming[0];
 
   const surplus =
     (topStation.daily_target || 0) > 0
@@ -393,7 +401,12 @@ function buildDryOutCountdownCard(telemetry: ExecutiveTelemetry): MorningStoryCa
   const candidates: DryOutCandidate[] = [];
 
   for (const s of telemetry.all_stations || []) {
-    const burn = s.rolling_7d_burn || s.sale_qty || 0;
+    const burn =
+      Number.isFinite(s.rolling_7d_burn) && (s.rolling_7d_burn ?? 0) > 0
+        ? s.rolling_7d_burn!
+        : Number.isFinite(s.sale_qty) && s.sale_qty > 0
+          ? s.sale_qty
+          : 0;
     const days = s.smart_days_left ?? s.days_left;
     if (burn > 0 && typeof days === 'number' && Number.isFinite(days) && days >= 0) {
       candidates.push({
@@ -402,7 +415,7 @@ function buildDryOutCountdownCard(telemetry: ExecutiveTelemetry): MorningStoryCa
         state: s.state,
         tm: s.tm,
         daysLeft: days,
-        stockLtr: s.closing_dip_in_ltr || 0,
+        stockLtr: Number.isFinite(s.closing_dip_in_ltr) ? s.closing_dip_in_ltr! : 0,
         burnLpd: burn,
         dryoutLabel: s.expected_dryout_label,
       });

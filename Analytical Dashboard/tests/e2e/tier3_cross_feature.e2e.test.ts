@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import ExcelJS from 'exceljs';
 
 import {
+  restoreRuntimeArtifacts,
   snapshotWorkspaceIntegrity,
   verifyWorkspaceIntegrity,
   type WorkspaceIntegritySnapshot,
@@ -39,7 +40,10 @@ before(() => {
 });
 
 after(() => {
-  if (rootSnapshot) verifyWorkspaceIntegrity(rootSnapshot);
+  if (rootSnapshot) {
+    restoreRuntimeArtifacts(rootSnapshot);
+    verifyWorkspaceIntegrity(rootSnapshot);
+  }
 });
 
 describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => {

@@ -16,6 +16,7 @@ import productConfig from '../../../product-config.json';
 export const STATE_MAP: Record<string, string> = {
   ...productConfig.analytics.stateMap,
   'ELANGO R': 'TN',
+  'ELANGO': 'TN',
   'KKA': 'KA',
   'KAR': 'KA',
   'MS': 'MH',
@@ -43,11 +44,11 @@ export const VALID_INDIAN_STATES = new Set<string>([
 ]);
 
 export function normalizeStateCode(raw: string, fallbackState?: string): string {
-  const s = (raw || '').trim().toUpperCase();
+  const s = (raw || '').trim().replace(/\s+/g, ' ').toUpperCase();
   if (STATE_MAP[s]) return STATE_MAP[s];
   if (VALID_INDIAN_STATES.has(s)) return s;
   if (fallbackState) {
-    const fb = (fallbackState || '').trim().toUpperCase();
+    const fb = (fallbackState || '').trim().replace(/\s+/g, ' ').toUpperCase();
     if (STATE_MAP[fb]) return STATE_MAP[fb];
     if (VALID_INDIAN_STATES.has(fb)) return fb;
   }

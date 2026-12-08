@@ -107,7 +107,7 @@ function snapshotAuthTree(authDirPath: string): {
     : null;
 
   const TRANSIENT_CHROME_RUNTIME =
-    /^(?:\.chrome\.pid|lockfile|LOCK|LOG(?:\.old)?|CURRENT|MANIFEST-.*|DevToolsActivePort|Singleton.*|BrowserMetrics.*|Crashpad.*|.*\.log|.*-journal|.*-wal|.*-shm|the-real-index|index|QuotaManager(?:-journal)?|DIPS(?:-wal)?|ukm_db(?:-wal)?|TransportSecurity|Variations.*)$/i;
+    /^(?:\.chrome\.pid|lockfile|LOCK|LOG(?:\.old)?|CURRENT|MANIFEST-.*|DevToolsActivePort|Singleton.*|BrowserMetrics.*|Crashpad.*|.*\.log|.*-journal|.*-wal|.*-shm|the-real-index|index|QuotaManager(?:-journal)?|DIPS(?:-wal)?|ukm_db(?:-wal)?|TransportSecurity|Variations.*|Preferences|Secure Preferences|Local State|Last Browser|BookmarkMergedSurfaceOrdering|Visited Links|Top Sites|Shortcuts|Favicons|History|Web Data|Reporting and NEL|Network Persistent State)$/i;
   const TRANSIENT_CHROME_DIRS =
     /^(?:Code Cache|Cache|GPUCache|GrShaderCache|ShaderCache|GraphiteDawnCache|DawnGraphiteCache|DawnWebGPUCache|Service Worker|Session Storage|Shared Dictionary|blob_storage|component_crx_cache|extensions_crx_cache|Safe Browsing|Safe Browsing Network|OptimizationGuidePredictionModels|optimization_guide_hint_cache_store|Crashpad|Network|Local Storage|WebStorage|Sessions|Sessions_Encrypted|segmentation_platform|https_web\.whatsapp\.com_0\.indexeddb\.leveldb|https_web\.whatsapp\.com_0\.indexeddb\.blob|Sync Data|AutofillStrikeDatabase|BudgetDatabase|Site Characteristics Database|VideoDecodeStats|shared_proto_db|Feature Engagement Tracker|Platform Notifications)$/i;
 

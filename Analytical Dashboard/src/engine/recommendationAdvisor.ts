@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ExecutiveTelemetry } from '../types.js';
+import { normalizeStateCode, VALID_INDIAN_STATES } from './analyticsViews.js';
 import { parseTankCapacityLitres } from './tanker.js';
 import {
   buildRecommendationEvidencePack,
@@ -416,6 +417,9 @@ export function verifyAndGroundAiOutput(
     const proofSummary = String(raw.proof_summary || '').trim();
     const projNarrativeRaw = String(raw.projection_narrative || '').trim();
     const ignoredRaw = String(raw.what_happens_if_ignored || '').trim();
+    const sopRaw = raw.standard_operating_practice
+      ? String(raw.standard_operating_practice).trim()
+      : '';
 
     if (!title || !actionPlan || !reasonWhy || !proofSummary) {
       rejectionReasons.push(`Card #${idx + 1}: rejected — missing required decision, action, reason, or proof text.`);
@@ -431,6 +435,7 @@ export function verifyAndGroundAiOutput(
         { name: 'proof_summary', text: proofSummary },
         { name: 'projection_narrative', text: projNarrativeRaw },
         { name: 'what_happens_if_ignored', text: ignoredRaw },
+        ...(sopRaw ? [{ name: 'standard_operating_practice', text: sopRaw }] : []),
       ],
       citedAllowedNumbers,
     );
@@ -504,6 +509,9 @@ export function verifyAndGroundAiOutput(
           { name: 'hi.proof_summary', text: hiCandidate.proof_summary },
           { name: 'hi.projection_narrative', text: hiCandidate.projection_narrative },
           { name: 'hi.what_happens_if_ignored', text: hiCandidate.what_happens_if_ignored },
+          ...(hiCandidate.standard_operating_practice
+            ? [{ name: 'hi.standard_operating_practice', text: hiCandidate.standard_operating_practice }]
+            : []),
         ],
         citedAllowedNumbers,
       );
@@ -547,7 +555,7 @@ export function verifyAndGroundAiOutput(
       : 'Station';
 
     // Guard against AI labeling TM as State or non-state string in state field
-    let cardState = raw.state || primaryEv.state;
+    let cardState: string | undefined = raw.state || primaryEv.state;
     let cardTm = raw.tm || primaryEv.tm;
 
     if (primaryEv.id.startsWith('EV-TM-') || (cardTm && /elango/i.test(cardTm)) || (cardState && /elango/i.test(cardState))) {
@@ -560,16 +568,22 @@ export function verifyAndGroundAiOutput(
       }
     }
     if (cardState) {
-      const upperSt = cardState.trim().toUpperCase();
-      if (upperSt === 'KKA' || upperSt === 'KAR') cardState = 'KA';
-      else if (upperSt === 'MS') cardState = 'MH';
-      else if (upperSt === 'AP') cardState = 'TG';
-      else if (upperSt === 'RAJ') cardState = 'RJ';
-      else if (upperSt === 'ELANGO R') {
-        cardState = 'TN';
-        cardTm = 'Elango R';
+      const normalized = normalizeStateCode(cardState, primaryEv.state);
+      if (VALID_INDIAN_STATES.has(normalized)) {
+        cardState = normalized;
+      } else {
+        const evState = primaryEv.state ? normalizeStateCode(primaryEv.state) : 'OTHER';
+        cardState = VALID_INDIAN_STATES.has(evState) ? evState : undefined;
       }
     }
+
+    const rawErpUpper = raw.erp_code ? String(raw.erp_code).trim().toUpperCase() : undefined;
+    const verifiedErpCode = primaryEv.erp_code
+      ? primaryEv.erp_code
+      : rawErpUpper &&
+          citedRecords.some((r) => r.erp_code && r.erp_code.trim().toUpperCase() === rawErpUpper)
+        ? rawErpUpper
+        : undefined;
 
     accepted.push({
       id: `AI-${finalPersona.toUpperCase()}-${idx + 1}`,
@@ -578,7 +592,7 @@ export function verifyAndGroundAiOutput(
       priority,
       scope_type: scopeType,
       target_entity: String(raw.target_entity || primaryEv.subject).trim(),
-      erp_code: raw.erp_code || primaryEv.erp_code,
+      erp_code: verifiedErpCode,
       state: cardState,
       tm: cardTm,
       decision_title: title,
@@ -586,9 +600,7 @@ export function verifyAndGroundAiOutput(
       reason_why: reasonWhy,
       explanation,
       proof_summary: proofSummary,
-      standard_operating_practice: raw.standard_operating_practice
-        ? String(raw.standard_operating_practice).trim()
-        : undefined,
+      standard_operating_practice: sopRaw || undefined,
       evidence_ids: finalCitedIds,
       what_happens_if_done: {
         label: 'Projection',

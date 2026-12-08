@@ -165,6 +165,10 @@ export function formatActionCounterLabel(
   return `Flagged ${weekday} — ${formatRupeesCompactShort(item.daily_impact_rs)}/day at risk`;
 }
 
+function stripEpisodeSuffix(actionKey: string): string {
+  return actionKey.replace(/#\d{4}-\d{2}-\d{2}(?:#\d+)?$/, '');
+}
+
 function buildActionKey(rec: PersonaRecommendation): string {
   const scope = sanitizeKeySegment(rec.scope_type || 'STATION');
   if (rec.erp_code?.trim()) {
@@ -327,7 +331,7 @@ function isPreviouslyFlaggedStillUnresolved(
     }
     if (metaKind === 'supply_chain') {
       const coverDays = station.smart_days_left ?? station.days_left;
-      if (Number.isFinite(coverDays) && coverDays <= 2.2) {
+      if (!Number.isFinite(coverDays) || coverDays <= 2.2) {
         return { unresolved: true, closedReason: '', recoveredLitres: 0, recoveredRs: 0 };
       }
       const recoveredLitres = roundMetric(Math.max(prev.daily_impact_litres, station.sale_qty));
@@ -540,17 +544,27 @@ export async function reconcileActionLedger(
     });
   }
 
-  const prevMap = new Map<string, ActionLedgerItem>();
+  const openByBaseKey = new Map<string, ActionLedgerItem>();
+  const usedKeys = new Set<string>();
+  const closedBaseKeys = new Set<string>();
   for (const item of previousEntries) {
-    prevMap.set(item.action_key, item);
+    usedKeys.add(item.action_key);
+    const base = stripEpisodeSuffix(item.action_key);
+    if (item.status === 'OPEN') {
+      openByBaseKey.set(base, item);
+    } else if (item.status === 'CLOSED') {
+      closedBaseKeys.add(base);
+    }
   }
 
+  const matchedPrevKeys = new Set<string>();
   const reconciled: ActionLedgerItem[] = [];
 
   // 1. Active today P1 items
-  for (const [actionKey, candidate] of todayP1Map.entries()) {
-    const prev = prevMap.get(actionKey);
-    if (prev && prev.status === 'OPEN') {
+  for (const [baseKey, candidate] of todayP1Map.entries()) {
+    const prev = openByBaseKey.get(baseKey);
+    if (prev) {
+      matchedPrevKeys.add(prev.action_key);
       const isSameOrReplay = saleDate <= prev.last_seen_date;
       const ignoredDays = isSameOrReplay ? prev.ignored_days : prev.ignored_days + 1;
       const cumulativeLossRs = isSameOrReplay
@@ -596,9 +610,20 @@ export async function reconcileActionLedger(
       continue;
     }
 
+    let episodeKey = baseKey;
+    if (closedBaseKeys.has(baseKey) || usedKeys.has(baseKey)) {
+      let candidateKey = `${baseKey}#${saleDate}`;
+      let suffix = 2;
+      while (usedKeys.has(candidateKey)) {
+        candidateKey = `${baseKey}#${saleDate}#${suffix}`;
+        suffix += 1;
+      }
+      episodeKey = candidateKey;
+    }
+    usedKeys.add(episodeKey);
+
     const fresh: ActionLedgerItem = {
-      id: prev?.id,
-      action_key: actionKey,
+      action_key: episodeKey,
       recommendation_id: candidate.rec.id,
       persona: candidate.rec.persona,
       priority: candidate.rec.priority,
@@ -632,9 +657,9 @@ export async function reconcileActionLedger(
     reconciled.push(fresh);
   }
 
-  // 2. Previous items absent from today's P1 list
+  // 2. Previous items absent from today's P1 list (plus immutable CLOSED history)
   for (const prev of previousEntries) {
-    if (todayP1Map.has(prev.action_key)) continue;
+    if (matchedPrevKeys.has(prev.action_key)) continue;
 
     if (prev.status === 'CLOSED' || saleDate <= prev.last_seen_date) {
       reconciled.push({

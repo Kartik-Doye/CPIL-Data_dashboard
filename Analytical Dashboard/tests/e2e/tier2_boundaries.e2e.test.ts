@@ -7,6 +7,7 @@ import ExcelJS from 'exceljs';
 import {
   findEnvFiles,
   getRepoRoot,
+  restoreRuntimeArtifacts,
   snapshotWorkspaceIntegrity,
   verifyWorkspaceIntegrity,
   type WorkspaceIntegritySnapshot,
@@ -55,7 +56,10 @@ after(async () => {
     await sharedServer.stop();
     sharedServer = null;
   }
-  if (rootSnapshot) verifyWorkspaceIntegrity(rootSnapshot);
+  if (rootSnapshot) {
+    restoreRuntimeArtifacts(rootSnapshot);
+    verifyWorkspaceIntegrity(rootSnapshot);
+  }
 });
 
 describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () => {
@@ -793,11 +797,33 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
     it('F10-T2-4: Wednesday asOfDate omits weekly trophy lines while Monday/Friday includes them', async () => {
       const mod = await loadTargetModule('tmGamification');
       const compute = pickExport<Function>(mod, ['computeTmGamification'], 'tmGamification');
+      const formatTrophyLines = pickExport<Function>(mod, ['formatTmTrophyLines'], 'tmGamification');
+      const waMod = await loadTargetModule('whatsappBriefing');
+      const buildWa = pickExport<Function>(waMod, ['buildExecutiveWhatsAppMessage'], 'whatsappBriefing');
       const tel = buildExecutiveTelemetryFixture();
+
       const wed = compute({ currentTms: tel.tm_summary, previousDayTms: tel.tm_summary, dailyTmHistory: [], asOfDate: '2026-12-02' });
       const mon = compute({ currentTms: tel.tm_summary, previousDayTms: tel.tm_summary, dailyTmHistory: [], asOfDate: '2026-11-30' });
-      assert.equal(wed.trophies.length, 0);
-      assert.ok(mon.trophies.length >= 2);
+      const fri = compute({ currentTms: tel.tm_summary, previousDayTms: tel.tm_summary, dailyTmHistory: [], asOfDate: '2026-12-04' });
+
+      assert.deepEqual(formatTrophyLines(wed), []);
+      assert.doesNotMatch(String(wed.trophyPeriodLabel || ''), /Monday Trophy Awards|Friday Trophy Awards/);
+      assert.equal(formatTrophyLines(mon).length, 3);
+      assert.match(String(mon.trophyPeriodLabel || ''), /Monday Trophy Awards/);
+      assert.equal(formatTrophyLines(fri).length, 3);
+      assert.match(String(fri.trophyPeriodLabel || ''), /Friday Trophy Awards/);
+
+      const wedWa = buildWa({ ...tel, date: '2026-12-02', tm_gamification: wed });
+      const monWa = buildWa({ ...tel, date: '2026-11-30', tm_gamification: mon });
+      assert.equal(wedWa.includes('Trophy:'), false);
+      assert.equal(monWa.includes('Trophy:'), true);
+
+      const wedEmail = buildExecutiveEmail({ ...tel, date: '2026-12-02', tm_gamification: wed });
+      const monEmail = buildExecutiveEmail({ ...tel, date: '2026-11-30', tm_gamification: mon });
+      assert.equal(wedEmail.html.includes('TM of the Week'), false);
+      assert.equal(monEmail.html.includes('TM of the Week'), true);
+      assert.equal(monEmail.html.includes('Turnaround TM'), true);
+      assert.equal(monEmail.html.includes('Digital Champion'), true);
     });
 
     it('F10-T2-5: breaks ties deterministically and excludes "No TM" / "Unassigned" from trophies', async () => {

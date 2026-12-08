@@ -333,47 +333,64 @@ export async function loadVerdictContextFromDb(
 }
 
 export function formatIngestionVerdictWhatsApp(verdict: IngestionVerdict): string {
+  const saleDate = String(verdict?.saleDate || '');
+  const insertedRows = Number.isFinite(Number(verdict?.insertedRows)) ? Number(verdict.insertedRows) : 0;
+  const totalLitres = Number.isFinite(Number(verdict?.totalLitres)) ? Number(verdict.totalLitres) : 0;
+  const elapsedMs = Number.isFinite(Number(verdict?.elapsedMs)) ? Number(verdict.elapsedMs) : 0;
+  const zeroStations = Array.isArray(verdict?.day1ZeroSaleStations) ? verdict.day1ZeroSaleStations : [];
+  const schemeJumps = Array.isArray(verdict?.schemeJumps) ? verdict.schemeJumps : [];
+  const tmMilestones = Array.isArray(verdict?.tmMtdMilestones) ? verdict.tmMtdMilestones : [];
+
   const lines: string[] = [
-    `⚡ *GO GAS INSTANT UPLOAD VERDICT | ${verdict.saleDate}*`,
-    `📦 *Loaded:* ${verdict.insertedRows} stations | *Total:* ${fmtQty(verdict.totalLitres)} L (${verdict.elapsedMs}ms)`,
+    `⚡ *GO GAS INSTANT UPLOAD VERDICT | ${saleDate}*`,
+    `📦 *Loaded:* ${insertedRows} stations | *Total:* ${fmtQty(totalLitres)} L (${elapsedMs}ms)`,
   ];
 
-  if (verdict.day1ZeroSaleStations.length > 0) {
-    const topZero = verdict.day1ZeroSaleStations
+  if (zeroStations.length > 0) {
+    const topZero = zeroStations
       .slice(0, 3)
       .map((s) => `${s.alds_name} (${s.tm}, prev ${fmtQty(s.prior_sale_qty)} L)`)
       .join('; ');
     lines.push(
-      `🚨 *Day-1 Zero Sale (${verdict.day1ZeroSaleStations.length}):* ${topZero}${verdict.day1ZeroSaleStations.length > 3 ? ` +${verdict.day1ZeroSaleStations.length - 3} more` : ''}`,
+      `🚨 *Day-1 Zero Sale (${zeroStations.length}):* ${topZero}${zeroStations.length > 3 ? ` +${zeroStations.length - 3} more` : ''}`,
     );
   } else {
     lines.push(`✅ *Day-1 Zero Sale:* None`);
   }
 
-  if (verdict.schemeJumps.length > 0) {
-    const topScheme = verdict.schemeJumps
+  if (schemeJumps.length > 0) {
+    const topScheme = schemeJumps
       .slice(0, 3)
       .map((s) => `${s.alds_name} (+₹${fmtQty(s.jump_rs)})`)
       .join('; ');
     lines.push(
-      `⚠️ *Scheme Jumps (${verdict.schemeJumps.length}):* ${topScheme}${verdict.schemeJumps.length > 3 ? ` +${verdict.schemeJumps.length - 3} more` : ''}`,
+      `⚠️ *Scheme Jumps (${schemeJumps.length}):* ${topScheme}${schemeJumps.length > 3 ? ` +${schemeJumps.length - 3} more` : ''}`,
     );
   }
 
-  if (verdict.tmMtdMilestones.length > 0) {
-    const topMs = verdict.tmMtdMilestones
+  if (tmMilestones.length > 0) {
+    const topMs = tmMilestones
       .slice(0, 3)
       .map((m) => `${m.tm} (${m.mtd_pct}% • ${m.milestone_pct}% milestone)`)
       .join('; ');
-    lines.push(`🏆 *TM MTD Milestones (${verdict.tmMtdMilestones.length}):* ${topMs}`);
+    lines.push(`🏆 *TM MTD Milestones (${tmMilestones.length}):* ${topMs}`);
   }
 
   return lines.join('\n');
 }
 
 export function formatIngestionVerdictEmailHtml(verdict: IngestionVerdict): string {
+  const saleDate = String(verdict?.saleDate || '');
+  const insertedRows = Number.isFinite(Number(verdict?.insertedRows)) ? Number(verdict.insertedRows) : 0;
+  const totalLitres = Number.isFinite(Number(verdict?.totalLitres)) ? Number(verdict.totalLitres) : 0;
+  const elapsedMs = Number.isFinite(Number(verdict?.elapsedMs)) ? Number(verdict.elapsedMs) : 0;
+  const zeroStations = Array.isArray(verdict?.day1ZeroSaleStations) ? verdict.day1ZeroSaleStations : [];
+  const schemeJumps = Array.isArray(verdict?.schemeJumps) ? verdict.schemeJumps : [];
+  const tmMilestones = Array.isArray(verdict?.tmMtdMilestones) ? verdict.tmMtdMilestones : [];
+  const alerts = Array.isArray(verdict?.alerts) ? verdict.alerts : [];
+
   const alertsHtml =
-    verdict.alerts.length > 0
+    alerts.length > 0
       ? `
         <table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:10px">
           <thead>
@@ -384,7 +401,7 @@ export function formatIngestionVerdictEmailHtml(verdict: IngestionVerdict): stri
             </tr>
           </thead>
           <tbody>
-            ${verdict.alerts
+            ${alerts
               .map((a) => {
                 const color =
                   a.severity === 'critical'
@@ -408,12 +425,12 @@ export function formatIngestionVerdictEmailHtml(verdict: IngestionVerdict): stri
 
   return `
     <div style="margin:18px 0;padding:14px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc">
-      <h2 style="margin:0 0 6px;font-size:14px;color:#0f172a">⚡ Instant Sales Upload Verdict (${escapeHtml(verdict.saleDate)})</h2>
+      <h2 style="margin:0 0 6px;font-size:14px;color:#0f172a">⚡ Instant Sales Upload Verdict (${escapeHtml(saleDate)})</h2>
       <p style="margin:0 0 8px;font-size:12px;color:#334155">
-        <strong>${verdict.insertedRows}</strong> stations committed • <strong>${escapeHtml(fmtQty(verdict.totalLitres))} L</strong> • Computed in <strong>${verdict.elapsedMs}ms</strong>
+        <strong>${insertedRows}</strong> stations committed • <strong>${escapeHtml(fmtQty(totalLitres))} L</strong> • Computed in <strong>${elapsedMs}ms</strong>
       </p>
       <p style="margin:0;font-size:12px;color:#475569">
-        Day-1 Zero Sale: <strong>${verdict.day1ZeroSaleStations.length}</strong> • Scheme Jumps: <strong>${verdict.schemeJumps.length}</strong> • TM MTD Milestones: <strong>${verdict.tmMtdMilestones.length}</strong>
+        Day-1 Zero Sale: <strong>${zeroStations.length}</strong> • Scheme Jumps: <strong>${schemeJumps.length}</strong> • TM MTD Milestones: <strong>${tmMilestones.length}</strong>
       </p>
       ${alertsHtml}
     </div>

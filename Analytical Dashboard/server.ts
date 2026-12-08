@@ -29,7 +29,7 @@ import {
 } from './src/engine/analyticsViews.js';
 import { query, queryLoader, isLoaderConfigured, testDbConnection, getDbAuditReport, getDbConnectionDetails } from './src/engine/db.js';
 import { escapeCsvCell } from './src/engine/formatting.js';
-import { StationFieldNote, StationMonthlySales, StationRecord, TmGamificationEntry } from './src/types.js';
+import { IngestionVerdict, StationFieldNote, StationMonthlySales, StationRecord, TmGamificationEntry } from './src/types.js';
 import {
   sendExecutiveBriefing,
   sendWeeklyExecutiveDigest,
@@ -109,7 +109,6 @@ import {
 } from './src/engine/salesIngest.js';
 import {
   APP_BASE_URL,
-  APP_LOCAL_HOSTNAMES,
   APP_NAME,
   APP_REQUEST_BODY_LIMIT,
   APP_TIMEZONE,
@@ -1671,6 +1670,10 @@ app.get('/api/settings/benchmarks', async (_req: Request, res: Response) => {
 });
 
 app.post('/api/settings/benchmarks', async (req: Request, res: Response) => {
+  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
+    res.status(403).json({ error: 'Benchmark settings are only available from this computer.' });
+    return;
+  }
   try {
     if (req.body?.resetToExcel === true) {
       invalidateTmTargetDailyCache();
@@ -1741,9 +1744,13 @@ function isDispatchAuthorized(req: Request, requiredHeader: string): boolean {
     req.get('x-go-gas-whatsapp-request') === 'authorized-client' ||
     req.get('x-go-gas-email-request') === 'authorized-client';
 
+  if (!hasValidHeader) {
+    return false;
+  }
+
   const origin = req.get('origin');
   if (!origin) {
-    return hasValidHeader;
+    return true;
   }
 
   try {
@@ -1752,7 +1759,6 @@ function isDispatchAuthorized(req: Request, requiredHeader: string): boolean {
     const hostname = parsedOrigin.hostname.replace(/^\[|\]$/g, '');
     return (
       parsedOrigin.host === host ||
-      APP_LOCAL_HOSTNAMES.includes(hostname) ||
       (APP_TRUSTED_HOST_SUFFIXES.length > 0 &&
         APP_TRUSTED_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix)))
     );
@@ -2166,8 +2172,24 @@ app.post('/api/alerts/dispatch-now', async (req: Request, res: Response) => {
       return;
     }
 
-    const verdictPayload =
-      req.body?.verdict && typeof req.body.verdict === 'object' ? req.body.verdict : null;
+    let verdictPayload: IngestionVerdict | null = null;
+    if (req.body?.verdict !== undefined && req.body?.verdict !== null) {
+      const v = req.body.verdict;
+      const isValidVerdict =
+        typeof v === 'object' &&
+        !Array.isArray(v) &&
+        typeof v.saleDate === 'string' &&
+        Number.isFinite(Number(v.insertedRows)) &&
+        Number.isFinite(Number(v.totalLitres)) &&
+        Array.isArray(v.day1ZeroSaleStations) &&
+        Array.isArray(v.schemeJumps) &&
+        Array.isArray(v.tmMtdMilestones);
+      if (!isValidVerdict) {
+        res.status(400).json({ error: 'Malformed verdict payload.' });
+        return;
+      }
+      verdictPayload = v as IngestionVerdict;
+    }
 
     const dispatchWhatsApp = async () => {
       const waStatus = getWhatsAppStatus();
