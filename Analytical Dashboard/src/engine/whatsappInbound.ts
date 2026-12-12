@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import ExcelJS from 'exceljs';
 import productConfig from '../../../product-config.json';
 import type {
@@ -22,9 +21,10 @@ import {
   type StationContactMapping,
 } from './stationContactMapping.js';
 import { loadTmTargetDailyFromFile } from './tmTargetDaily.js';
+import { loadAppSettingWithMeta, saveAppSettingWithMeta } from './runtimeSettingsStore.js';
+import { resolveProjectRoot } from './projectRoot.js';
 
-const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../');
-const RUNTIME_SETTINGS_PATH = path.join(PROJECT_ROOT, '.runtime_settings.json');
+const PROJECT_ROOT = resolveProjectRoot(import.meta.url);
 const CONTACT_XLSX_PATH = path.join(PROJECT_ROOT, 'Contact.xlsx');
 const TM_TARGET_DAILY_PATH = path.join(PROJECT_ROOT, 'TM Target Daily.xlsx');
 
@@ -169,57 +169,13 @@ function formatIstTimestamp(date: Date): string {
   return `${formatted} IST`;
 }
 
-function readRuntimeSettingsDisk(): Record<string, unknown> {
-  try {
-    if (!fs.existsSync(RUNTIME_SETTINGS_PATH)) return {};
-    const parsed = JSON.parse(fs.readFileSync(RUNTIME_SETTINGS_PATH, 'utf-8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeRuntimeSettingDisk(key: string, value: unknown): void {
-  try {
-    const current = readRuntimeSettingsDisk();
-    current[key] = value;
-    fs.writeFileSync(RUNTIME_SETTINGS_PATH, JSON.stringify(current, null, 2), 'utf-8');
-  } catch {
-    // Best-effort disk fallback
-  }
-}
-
 async function loadSettingWithFallback<T>(key: string, defaultValue: T): Promise<T> {
-  try {
-    const rows = await query<{ value: T }>('SELECT value FROM settings WHERE key = $1', [key]);
-    if (rows.length > 0 && rows[0].value !== undefined && rows[0].value !== null) {
-      return rows[0].value;
-    }
-  } catch {
-    // Table or DB may be unavailable; fall back to disk settings
-  }
-  const disk = readRuntimeSettingsDisk();
-  if (disk[key] !== undefined && disk[key] !== null) {
-    return disk[key] as T;
-  }
-  return defaultValue;
+  const meta = await loadAppSettingWithMeta<T>(key, defaultValue, true);
+  return meta.value;
 }
 
-async function saveSettingWithFallback<T>(key: string, value: T): Promise<void> {
-  writeRuntimeSettingDisk(key, value);
-  if (!isLoaderConfigured()) return;
-  try {
-    await queryLoader(
-      `INSERT INTO settings (key, value)
-       VALUES ($1, $2::jsonb)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-      [key, JSON.stringify(value)],
-    );
-  } catch {
-    // Keep disk setting when PG settings write fails or schema is missing
-  }
+async function saveSettingWithFallback<T>(key: string, value: T, updatedBy = 'whatsapp-bot'): Promise<void> {
+  await saveAppSettingWithMeta(key, value, { updatedBy }).catch(() => undefined);
 }
 
 function extractContactsMap(raw: unknown): Record<string, string> {
@@ -1278,7 +1234,26 @@ export async function handleInboundWhatsAppMessage(input: {
   if (deps.saveActionStore) {
     await deps.saveActionStore(nextStore);
   } else {
-    await saveSettingWithFallback('station_action_tracker', nextStore);
+    if (isLoaderConfigured()) {
+      const updatedEntry = dateActions[targetStation.erp_code];
+      await queryLoader(
+        `INSERT INTO public.station_actions (sale_date, erp_code, status, note, version, updated_by, updated_at)
+         VALUES ($1::date, $2, $3, $4, 1, $5, NOW())
+         ON CONFLICT (sale_date, erp_code) DO UPDATE SET
+           status = EXCLUDED.status,
+           note = EXCLUDED.note,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()`,
+        [
+          saleDate,
+          targetStation.erp_code,
+          updatedEntry.status,
+          updatedEntry.note,
+          `${auth.name} (WhatsApp)`,
+        ],
+      ).catch(() => undefined);
+    }
+    await saveSettingWithFallback('station_action_tracker', nextStore, `${auth.name} (WhatsApp)`);
   }
 
   if (deps.insertFieldNote) {

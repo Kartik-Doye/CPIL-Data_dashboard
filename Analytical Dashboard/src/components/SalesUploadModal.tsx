@@ -294,7 +294,6 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-go-gas-email-request': 'authorized-client',
           },
           body: JSON.stringify({ fileName: file.name, base64Data: resultStr }),
         });
@@ -325,7 +324,6 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-email-request': 'authorized-client',
         },
         body: JSON.stringify({
           fileName,
@@ -369,8 +367,6 @@ export const SalesUploadModal: React.FC<SalesUploadModalProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-email-request': 'authorized-client',
-          'x-go-gas-whatsapp-request': 'authorized-client',
         },
         body: JSON.stringify({
           saleDate: verdict.saleDate,

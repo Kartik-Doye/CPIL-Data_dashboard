@@ -153,7 +153,6 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-go-gas-email-request': 'authorized-client',
       },
       body: JSON.stringify({ tmTargets: nextTmTargets, stationTargets: nextStationTargets }),
     }).catch(() => {});
@@ -167,7 +166,6 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-email-request': 'authorized-client',
         },
         body: JSON.stringify({ resetToExcel: true }),
       });

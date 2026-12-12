@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { io } from 'socket.io-client';
-import { Flame, RefreshCw, Download, CheckCircle, AlertTriangle, Sun, Moon, PanelLeft, Database, Upload } from 'lucide-react';
+import { Flame, RefreshCw, Download, CheckCircle, AlertTriangle, Sun, Moon, PanelLeft, Database, Upload, Shield, KeyRound, LogOut } from 'lucide-react';
 import { ExecutiveTelemetry, DatabaseDiagnostics } from '../types';
 import { getDbConnectionHealth } from '../engine/dbHealth';
+import type { FrontendAuthUser } from '../lib/apiClient';
 
 interface NavbarProps {
   data: ExecutiveTelemetry | null;
@@ -18,6 +19,10 @@ interface NavbarProps {
   onOpenWhatsApp?: () => void;
   onOpenSalesUpload?: () => void;
   dbDiagnostics?: DatabaseDiagnostics | null;
+  authUser?: FrontendAuthUser | null;
+  onOpenUserManagement?: () => void;
+  onOpenChangePassword?: () => void;
+  onLogout?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -34,11 +39,21 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenWhatsApp,
   onOpenSalesUpload,
   dbDiagnostics,
+  authUser,
+  onOpenUserManagement,
+  onOpenChangePassword,
+  onLogout,
 }) => {
+  const isAdmin = !authUser || authUser.role === 'ADMIN';
+  const canViewWhatsAppStatus = !authUser || authUser.role === 'ADMIN' || authUser.role === 'EXECUTIVE' || authUser.role === 'LOGISTICS';
   const health = getDbConnectionHealth(dbDiagnostics || data?.db_diagnostics, loading);
   const [waConnected, setWaConnected] = useState<boolean | null>(null);
 
   useEffect(() => {
+    if (!canViewWhatsAppStatus) {
+      setWaConnected(null);
+      return;
+    }
     let active = true;
     const checkWa = () => {
       fetch('/api/whatsapp/status')
@@ -51,7 +66,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     checkWa();
 
     // Subscribe to real-time Socket.IO status updates instead of aggressive HTTP polling
-    const socket = io({ path: '/socket.io' });
+    const socket = io({ path: '/socket.io', withCredentials: true });
     socket.on('status-update', (latestStatus: string) => {
       if (active) setWaConnected(latestStatus === 'Ready');
     });
@@ -63,7 +78,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       clearInterval(timer);
       socket.disconnect();
     };
-  }, []);
+  }, [canViewWhatsAppStatus]);
 
   return (
     <header className="sticky top-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 transition-colors">
@@ -105,11 +120,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                 {/* Top Visual Status Indicator Badge based on db_diagnostics */}
                 <button
                   type="button"
-                  onClick={onOpenDbInspector}
+                  onClick={isAdmin ? onOpenDbInspector : undefined}
                   data-testid="navbar-pg-health-badge"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-all cursor-pointer shadow-2xs ${health.badgeBg} ${health.badgeText} ${health.badgeBorder} hover:opacity-90`}
-                  title={health.tooltip}
-                  aria-label={`PostgreSQL Status: ${health.label}. Click to inspect database.`}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-all ${isAdmin ? 'cursor-pointer hover:opacity-90' : 'cursor-default'} shadow-2xs ${health.badgeBg} ${health.badgeText} ${health.badgeBorder}`}
+                  title={isAdmin ? health.tooltip : `PostgreSQL Status: ${health.label}`}
+                  aria-label={`PostgreSQL Status: ${health.label}${isAdmin ? '. Click to inspect database.' : ''}`}
                 >
                   <span className="relative flex h-2 w-2">
                     {health.status === 'healthy' && (
@@ -119,9 +134,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </span>
                   <Database className="w-3 h-3 shrink-0 opacity-80" />
                   <span className="font-semibold">{health.shortLabel}</span>
-                  <span className="hidden sm:inline font-mono text-[10px] opacity-75">
-                    ({health.host}:{health.port})
-                  </span>
+                  {isAdmin && (
+                    <span className="hidden sm:inline font-mono text-[10px] opacity-75">
+                      ({health.host}:{health.port})
+                    </span>
+                  )}
                 </button>
 
                 {data && (
@@ -137,15 +154,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <span className="font-mono text-slate-700 dark:text-slate-300">
                   {data?.date ? `Data: ${data.date}` : 'Awaiting DB Connection'}
                 </span>
-                <span className="text-slate-300 dark:text-slate-600">•</span>
-                <button
-                  type="button"
-                  onClick={onOpenDbInspector}
-                  className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline decoration-dotted transition-colors cursor-pointer"
-                  title="Open PostgreSQL Database Inspector"
-                >
-                  <span>DB: {health.database}</span>
-                </button>
+                {isAdmin && (
+                  <>
+                    <span className="text-slate-300 dark:text-slate-600">•</span>
+                    <button
+                      type="button"
+                      onClick={onOpenDbInspector}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline decoration-dotted transition-colors cursor-pointer"
+                      title="Open PostgreSQL Database Inspector"
+                    >
+                      <span>DB: {health.database}</span>
+                    </button>
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -173,7 +194,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Actions */}
         <div className="flex items-center gap-2">
           {/* In-App Sales Workbook Uploader Button */}
-          {onOpenSalesUpload && (
+          {isAdmin && onOpenSalesUpload && (
             <button
               onClick={onOpenSalesUpload}
               className="flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-colors shadow-xs cursor-pointer bg-orange-50 hover:bg-orange-100 text-orange-700 border-orange-300 dark:bg-orange-950/50 dark:hover:bg-orange-900/60 dark:text-orange-300 dark:border-orange-800"
@@ -185,7 +206,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
 
           {/* WhatsApp Automation Center Button */}
-          {onOpenWhatsApp && (
+          {isAdmin && onOpenWhatsApp && (
             <button
               onClick={onOpenWhatsApp}
               className={`flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-colors shadow-xs cursor-pointer ${
@@ -216,15 +237,17 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
 
           {/* PostgreSQL DB Inspector Button */}
-          <button
-            onClick={onOpenDbInspector}
-            className={`flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-colors shadow-xs cursor-pointer ${health.badgeBg} ${health.badgeText} ${health.badgeBorder} hover:opacity-90`}
-            title={`Inspect PostgreSQL Database Connection (${health.label})`}
-          >
-            <span className={`w-2 h-2 rounded-full ${health.dotColor}`} />
-            <Database className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">DB Inspector</span>
-          </button>
+          {isAdmin && (
+            <button
+              onClick={onOpenDbInspector}
+              className={`flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-colors shadow-xs cursor-pointer ${health.badgeBg} ${health.badgeText} ${health.badgeBorder} hover:opacity-90`}
+              title={`Inspect PostgreSQL Database Connection (${health.label})`}
+            >
+              <span className={`w-2 h-2 rounded-full ${health.dotColor}`} />
+              <Database className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">DB Inspector</span>
+            </button>
+          )}
 
           {/* Light / Dark Mode Toggle Button */}
           <button
@@ -287,6 +310,54 @@ export const Navbar: React.FC<NavbarProps> = ({
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-orange-500' : ''}`} />
           </button>
+
+          {authUser && (
+            <div className="flex items-center gap-1.5 pl-1.5 border-l border-slate-200 dark:border-slate-700">
+              <div className="hidden xl:flex flex-col items-end leading-tight mr-1">
+                <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-100">
+                  {authUser.displayName}
+                </span>
+                <span className="text-[9px] font-bold uppercase tracking-wider text-orange-600 dark:text-orange-400">
+                  {authUser.role}
+                </span>
+              </div>
+
+              {authUser.role === 'ADMIN' && onOpenUserManagement && (
+                <button
+                  type="button"
+                  onClick={onOpenUserManagement}
+                  className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                  title="Manage Users & Audit Logs"
+                >
+                  <Shield className="w-3.5 h-3.5 text-orange-500" />
+                  <span className="hidden md:inline">Users &amp; Audit</span>
+                </button>
+              )}
+
+              {onOpenChangePassword && (
+                <button
+                  type="button"
+                  onClick={onOpenChangePassword}
+                  className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                  title="Change Password"
+                >
+                  <KeyRound className="w-4 h-4" />
+                </button>
+              )}
+
+              {onLogout && (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 transition-colors cursor-pointer"
+                  title="Sign Out"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Sign Out</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

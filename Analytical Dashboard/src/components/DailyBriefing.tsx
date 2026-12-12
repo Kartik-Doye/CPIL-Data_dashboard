@@ -49,7 +49,6 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data, onOpenWhatsA
     try {
       const res = await fetch('/api/weekly-digest/send-email', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || 'Weekly email failed.');
@@ -71,7 +70,6 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data, onOpenWhatsA
     try {
       const res = await fetch('/api/weekly-digest/send-whatsapp', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || 'Weekly WhatsApp failed.');
@@ -111,7 +109,6 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data, onOpenWhatsA
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-email-request': 'authorized-client',
         },
         body: JSON.stringify({
           senderEmail: senderEmailDraft,
@@ -165,7 +162,6 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data, onOpenWhatsA
     try {
       const response = await fetch('/api/email/send', {
         method: 'POST',
-        headers: { 'X-GO-Gas-Email-Request': 'authorized-client' },
       });
       const contentType = response.headers.get('content-type') || '';
       const payload = contentType.includes('application/json')
@@ -193,9 +189,6 @@ export const DailyBriefing: React.FC<DailyBriefingProps> = ({ data, onOpenWhatsA
     try {
       const response = await fetch('/api/whatsapp/send-briefing', {
         method: 'POST',
-        headers: {
-          'x-go-gas-whatsapp-request': 'authorized-client',
-        },
       });
       const contentType = response.headers.get('content-type') || '';
       const payload = contentType.includes('application/json')

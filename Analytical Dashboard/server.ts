@@ -1,7 +1,6 @@
 import express, { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
-import { fileURLToPath } from 'url';
 import {
   generateForecast,
   generateStateForecasts,
@@ -27,7 +26,7 @@ import {
   getDataStatusView,
   normalizeStateCode,
 } from './src/engine/analyticsViews.js';
-import { query, queryLoader, isLoaderConfigured, testDbConnection, getDbAuditReport, getDbConnectionDetails } from './src/engine/db.js';
+import { query, queryLoader, isLoaderConfigured, testDbConnection, getDbAuditReport, getDbConnectionDetails, closeDbPools } from './src/engine/db.js';
 import { escapeCsvCell } from './src/engine/formatting.js';
 import { IngestionVerdict, StationFieldNote, StationMonthlySales, StationRecord, TmGamificationEntry } from './src/types.js';
 import {
@@ -44,11 +43,15 @@ import cron from 'node-cron';
 import {
   getWhatsAppStatus,
   getWhatsAppAuditLog,
+  loadWhatsAppDispatchLogsFromDb,
   sendWhatsAppMessage,
   parseRecipientNumbers,
   buildExecutiveWhatsAppMessage,
   buildTankerDispatchWhatsAppMessage,
   setWhatsAppInboundHandler,
+  isMetaCloudApiConfigured,
+  verifyMetaWebhookSignature,
+  processCloudWebhookPayload,
 } from './src/engine/whatsappService.js';
 import { buildTmPersonalizedWhatsAppBrief } from './src/engine/whatsappBriefing.js';
 import {
@@ -95,11 +98,13 @@ import {
 } from './src/engine/ingestionVerdict.js';
 import {
   loadTmTargetDailyFromFile,
+  uploadTmTargetDailyBuffer,
   invalidateTmTargetDailyCache,
   TmTargetDailySummary,
 } from './src/engine/tmTargetDaily.js';
 import {
   initWhatsAppAutomation,
+  stopWhatsAppAutomation,
   getCurrentIstDateAndMinutes,
   parseCronDailySlots,
 } from './src/engine/whatsappAutomation.js';
@@ -112,7 +117,7 @@ import {
   APP_NAME,
   APP_REQUEST_BODY_LIMIT,
   APP_TIMEZONE,
-  APP_TRUSTED_HOST_SUFFIXES,
+  CRON_ENABLED,
   EMAIL_CRON_EXPRESSION,
   EMAIL_SCHEDULE_LABEL,
   EMAIL_SEND_COOLDOWN_SECONDS,
@@ -120,26 +125,92 @@ import {
   PORT,
   PRODUCT_CONFIG,
   TELEMETRY_CACHE_DURATION_MS,
+  TRUST_PROXY,
+  WHATSAPP_CLOUD_VERIFY_TOKEN,
   WHATSAPP_SEND_COOLDOWN_SECONDS,
 } from './src/engine/config.js';
+import {
+  ALL_USER_ROLES,
+  attachSessionMiddleware,
+  changeOwnPassword,
+  clearAuthCookie,
+  createUserByAdmin,
+  ensureBootstrapAdminUser,
+  isDbAuthMigrated,
+  isTrustedOriginHeader,
+  listAuditLogs,
+  listUsersForAdmin,
+  loginWithPassword,
+  recordAuditLog,
+  requireAuth,
+  requireCsrf,
+  requireRole,
+  revokeSession,
+  setAuthCookie,
+  updateUserByAdmin,
+  type AuthenticatedUser,
+  type UserRole,
+} from './src/engine/authService.js';
+import {
+  canUserAccessStation,
+  scopeRecommendationsForUser,
+  scopeTelemetryForUser,
+} from './src/engine/rbacScoping.js';
+import {
+  compressionMiddleware,
+  createRateLimiter,
+  errorHandlerMiddleware,
+  securityHeadersMiddleware,
+} from './src/engine/httpSecurity.js';
+import { logError, logInfo, requestLoggerMiddleware } from './src/engine/logger.js';
+import {
+  flushPendingSettingsWrites,
+  getSettingSync,
+  loadAppSettingWithMeta,
+  saveAppSettingWithMeta,
+  scrubLegacyPlaintextDiskSecrets,
+  setSettingFireAndForget,
+  SettingsVersionConflictError,
+} from './src/engine/runtimeSettingsStore.js';
+import { callWhatsAppWorker, isWorkerClientMode } from './src/engine/whatsappWorkerBridge.js';
+import { resolveProjectRoot } from './src/engine/projectRoot.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = resolveProjectRoot(import.meta.url);
 
 export const app = express();
 export const server = http.createServer(app);
 const isTestNoAutoStart =
   process.env.NODE_ENV === 'test' || process.env.GO_GAS_NO_AUTO_LISTEN === 'true';
 
-app.use(express.json({ limit: APP_REQUEST_BODY_LIMIT }));
+app.disable('x-powered-by');
+if (TRUST_PROXY === 'true') {
+  app.set('trust proxy', true);
+} else if (TRUST_PROXY === 'loopback') {
+  app.set('trust proxy', 'loopback');
+} else if (/^\d+$/.test(TRUST_PROXY)) {
+  app.set('trust proxy', Number(TRUST_PROXY));
+}
+
+app.use(securityHeadersMiddleware);
+app.use(compressionMiddleware);
+app.use(
+  express.json({
+    limit: APP_REQUEST_BODY_LIMIT,
+    verify: (req, _res, buf) => {
+      if (req.url?.startsWith('/api/webhooks/')) {
+        (req as any).rawBody = buf;
+      }
+    },
+  }),
+);
 app.use(express.urlencoded({ extended: true, limit: APP_REQUEST_BODY_LIMIT }));
+app.use(attachSessionMiddleware);
+app.use(requestLoggerMiddleware);
 
 setWhatsAppInboundHandler(async (input) => {
   const result = await handleInboundWhatsAppMessage(input);
   if (result.mutatedDb) {
-    runtimeSettings.delete('station_action_tracker');
-    cachedTelemetry = null;
-    lastLoadedTime = 0;
+    invalidateAllTelemetryCaches();
   }
   return result;
 });
@@ -203,75 +274,95 @@ if (!isTestNoAutoStart) {
   );
 }
 
-let cachedTelemetry: any = null;
-let lastLoadedTime = 0;
+const MAX_TELEMETRY_DATE_CACHE = 30;
+const telemetryCacheByDate = new Map<string, { data: any; loadedAt: number }>();
+let latestTelemetryDateKey = '';
+
+function invalidateAllTelemetryCaches(): void {
+  telemetryCacheByDate.clear();
+  latestTelemetryDateKey = '';
+}
+
+function getLatestCachedDate(): string | undefined {
+  if (latestTelemetryDateKey && telemetryCacheByDate.has(latestTelemetryDateKey)) {
+    return telemetryCacheByDate.get(latestTelemetryDateKey)?.data?.date || latestTelemetryDateKey;
+  }
+  return undefined;
+}
+
+function setTelemetryCacheEntry(dateKey: string, data: any, isDefaultLatest: boolean): void {
+  if (telemetryCacheByDate.has(dateKey)) {
+    telemetryCacheByDate.delete(dateKey);
+  }
+  telemetryCacheByDate.set(dateKey, { data, loadedAt: Date.now() });
+  while (telemetryCacheByDate.size > MAX_TELEMETRY_DATE_CACHE) {
+    const oldestKey = telemetryCacheByDate.keys().next().value;
+    if (!oldestKey) break;
+    telemetryCacheByDate.delete(oldestKey);
+    if (latestTelemetryDateKey === oldestKey) latestTelemetryDateKey = '';
+  }
+  if (isDefaultLatest) {
+    latestTelemetryDateKey = dateKey;
+  }
+}
+
 let emailSendInProgress = false;
 let lastEmailSentAt = 0;
 let whatsappSendInProgress = false;
 let lastWhatsAppSentAt = 0;
-const runtimeSettings = new Map<string, any>();
-const RUNTIME_SETTINGS_PATH = path.resolve(__dirname, '..', '.runtime_settings.json');
-
-function readDiskSettings(): Record<string, any> {
-  try {
-    if (fs.existsSync(RUNTIME_SETTINGS_PATH)) {
-      const raw = fs.readFileSync(RUNTIME_SETTINGS_PATH, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') return parsed;
-    }
-  } catch {
-    // Ignore malformed disk cache
-  }
-  return {};
-}
-
-function writeDiskSetting(key: string, value: any): void {
-  try {
-    const current = readDiskSettings();
-    current[key] = value;
-    fs.writeFileSync(RUNTIME_SETTINGS_PATH, JSON.stringify(current, null, 2), 'utf-8');
-  } catch {
-    // Ignore disk write failure
-  }
-}
 
 export async function loadAppSetting<T = any>(key: string, defaultValue: T): Promise<T> {
-  if (key !== 'station_action_tracker' && runtimeSettings.has(key)) {
-    return runtimeSettings.get(key) as T;
-  }
-  try {
-    const rows = await query<{ value: T }>('SELECT value FROM settings WHERE key = $1', [key]);
-    if (rows.length > 0 && rows[0].value !== undefined && rows[0].value !== null) {
-      runtimeSettings.set(key, rows[0].value);
-      writeDiskSetting(key, rows[0].value);
-      return rows[0].value;
-    }
-  } catch {
-    // Table may not be installed; fall back to disk settings
-  }
-  const disk = readDiskSettings();
-  if (disk[key] !== undefined && disk[key] !== null) {
-    runtimeSettings.set(key, disk[key]);
-    return disk[key] as T;
-  }
-  return defaultValue;
+  const meta = await loadAppSettingWithMeta<T>(key, defaultValue, key === 'station_action_tracker');
+  return meta.value;
 }
 
-export async function saveAppSetting<T = any>(key: string, value: T): Promise<void> {
-  runtimeSettings.set(key, value);
-  writeDiskSetting(key, value);
-  if (isLoaderConfigured()) {
-    try {
-      await queryLoader(
-        `INSERT INTO settings (key, value)
-         VALUES ($1, $2::jsonb)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-        [key, JSON.stringify(value)],
-      );
-    } catch {
-      // Keep in-memory & disk setting if DB write is not permitted for settings
-    }
+export async function saveAppSetting<T = any>(key: string, value: T, updatedBy = 'system'): Promise<void> {
+  await saveAppSettingWithMeta(key, value, { updatedBy });
+}
+
+async function loadStationActionsForDate(saleDate: string): Promise<Record<string, StationActionRecord>> {
+  const result: Record<string, StationActionRecord> = {};
+  const legacyStore = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>(
+    'station_action_tracker',
+    {},
+  );
+  const legacyDay = legacyStore[saleDate] || {};
+  for (const [erp, entry] of Object.entries(legacyDay)) {
+    result[erp.trim().toUpperCase()] = {
+      status: entry.status,
+      note: entry.note,
+      updatedAt: entry.updatedAt,
+      version: entry.version ?? 1,
+      updatedBy: entry.updatedBy,
+    };
   }
+  try {
+    const rows = await query<{
+      erp_code: string;
+      status: StationActionRecord['status'];
+      note: string;
+      version: number;
+      updated_by: string | null;
+      updated_at: string;
+    }>(
+      `SELECT erp_code, status, note, version, updated_by, updated_at
+       FROM public.station_actions
+       WHERE sale_date = $1::date`,
+      [saleDate],
+    );
+    for (const r of rows) {
+      result[r.erp_code.trim().toUpperCase()] = {
+        status: r.status,
+        note: r.note || '',
+        version: Number(r.version || 1),
+        updatedBy: r.updated_by || undefined,
+        updatedAt: r.updated_at,
+      };
+    }
+  } catch {
+    // Table optional / fallback to legacy store
+  }
+  return result;
 }
 
 let lastLoggedDbLoadKey = '';
@@ -504,7 +595,7 @@ async function loadFromDatabase(requestedDate?: string): Promise<any | null> {
       ? activeStns.reduce((a: number, b: any) => a + b.sale_qty, 0) / activeStns.length 
       : PRODUCT_CONFIG.analytics.defaultStationBenchmarkLitres;
     const tmTargetDaily = await loadTmTargetDailyFromFile(
-      path.resolve(__dirname, '..', 'TM Target Daily.xlsx'),
+      path.join(PROJECT_ROOT, 'TM Target Daily.xlsx'),
     ).catch((err) => {
       console.warn(`[TM TARGET DAILY] Could not read TM Target Daily.xlsx: ${err.message}`);
       return null;
@@ -1037,25 +1128,21 @@ async function processDataset(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[FORECAST FEEDBACK] Persistence unavailable: ${message}`);
-      const diskFeedback = readDiskSettings().forecast_feedback_cache as PersistedForecastErrors | undefined;
+      const diskFeedback = getSettingSync<PersistedForecastErrors | undefined>('forecast_feedback_cache', undefined);
       if (diskFeedback && diskFeedback.sample_count > 0) {
         persistedErrors = diskFeedback;
       }
       learningStatus = 'Adaptive walk-forward & disk-persisted forecast error learning is active.';
     }
   } else {
-    const diskFeedback = readDiskSettings().forecast_feedback_cache as PersistedForecastErrors | undefined;
+    const diskFeedback = getSettingSync<PersistedForecastErrors | undefined>('forecast_feedback_cache', undefined);
     if (diskFeedback && diskFeedback.sample_count > 0) {
       persistedErrors = diskFeedback;
     }
     learningStatus = 'Adaptive walk-forward & disk-persisted forecast error learning is active.';
   }
 
-  const stationActionsStore = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>(
-    'station_action_tracker',
-    {},
-  );
-  const activeStationActions = stationActionsStore[dailyView.sale_date] || {};
+  const activeStationActions = await loadStationActionsForDate(dailyView.sale_date);
 
   const forecastEngineResult = generateForecast(
     historySeries,
@@ -1073,7 +1160,7 @@ async function processDataset(
     })),
   );
   if (persistedErrors && persistedErrors.sample_count > 0) {
-    writeDiskSetting('forecast_feedback_cache', persistedErrors);
+    setSettingFireAndForget('forecast_feedback_cache', persistedErrors, 'forecast-learning');
   }
   forecastEngineResult.learning_status = learningStatus;
 
@@ -1475,20 +1562,20 @@ export function schedulePostIngestRefresh(
 async function getTelemetryDataUncoalesced(forceRefresh = false, requestedDate?: string) {
   const isConnected = await testDbConnection(forceRefresh);
   if (!isConnected) {
-    cachedTelemetry = null;
-    lastLoadedTime = 0;
+    invalidateAllTelemetryCaches();
     return null;
   }
 
   const now = Date.now();
   const isCustomDate = Boolean(requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate));
-  if (
-    cachedTelemetry &&
-    !forceRefresh &&
-    now - lastLoadedTime < TELEMETRY_CACHE_DURATION_MS &&
-    (!isCustomDate || cachedTelemetry.date === requestedDate)
-  ) {
-    return cachedTelemetry;
+  const lookupKey = isCustomDate ? requestedDate! : latestTelemetryDateKey;
+  if (!forceRefresh && lookupKey) {
+    const hit = telemetryCacheByDate.get(lookupKey);
+    if (hit && now - hit.loadedAt < TELEMETRY_CACHE_DURATION_MS) {
+      telemetryCacheByDate.delete(lookupKey);
+      telemetryCacheByDate.set(lookupKey, hit);
+      return hit.data;
+    }
   }
 
   const dbAudit = await getDbAuditReport();
@@ -1554,33 +1641,251 @@ async function getTelemetryDataUncoalesced(forceRefresh = false, requestedDate?:
     console.log(`======================================================\n`);
   }
 
+  setTelemetryCacheEntry(loadedTelemetry.date, loadedTelemetry, !isHistoricalInspection);
   if (!isHistoricalInspection) {
-    cachedTelemetry = loadedTelemetry;
-    lastLoadedTime = now;
     scheduleAutoRecommendationWarmup(loadedTelemetry);
   }
   return loadedTelemetry;
 }
 
-const QUIET_API_POLL_PATHS = new Set([
-  '/api/whatsapp/status',
-  '/api/whatsapp/config',
-  '/api/whatsapp/logs',
-  '/api/email/status',
-  '/api/holidays',
-  '/api/recommendations/config',
-]);
-
-// REST API Endpoints
-app.use((req, res, next) => {
-  if (req.url.startsWith('/api/') && !(req.method === 'GET' && QUIET_API_POLL_PATHS.has(req.path))) {
-    console.log(`[API REQUEST] ${req.method} ${req.url}`);
-  }
-  next();
+const loginRateLimiter = createRateLimiter({
+  windowMs: 15 * 60_000,
+  max: Number(process.env.RATE_LIMIT_LOGIN_MAX || 40),
+  keyGenerator: (req) => `login:${req.ip || req.socket.remoteAddress || 'unknown'}:${String(req.body?.username || '').trim().toLowerCase()}`,
 });
 
-// Dedicated DB Verification endpoint
-app.get('/api/db-verify', async (_req: Request, res: Response) => {
+const refreshRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: Number(process.env.RATE_LIMIT_REFRESH_MAX || (process.env.E2E_IPC_BRIDGE === '1' ? 500 : 30)),
+  skip: (req) => req.query.refresh !== 'true' && !req.path.startsWith('/api/recommendations'),
+});
+
+const apiWriteRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: Number(process.env.RATE_LIMIT_WRITE_MAX || (process.env.E2E_IPC_BRIDGE === '1' ? 1000 : 120)),
+  skip: (req) => req.method === 'GET' || req.method === 'HEAD',
+});
+
+// Unauthenticated Health & Readiness Endpoints
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    status: 'ok',
+    uptimeSec: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/readyz', async (_req: Request, res: Response) => {
+  try {
+    await query('SELECT 1 AS ready');
+    res.json({ status: 'ready', db: 'up', timestamp: new Date().toISOString() });
+  } catch (err: any) {
+    res.status(503).json({
+      status: 'degraded',
+      db: 'down',
+      error: err?.message || 'Database unavailable',
+    });
+  }
+});
+
+// Official Meta WhatsApp Cloud API Webhook (token + HMAC verified, no browser session)
+app.get('/api/webhooks/whatsapp', (req: Request, res: Response) => {
+  const mode = String(req.query['hub.mode'] || '');
+  const token = String(req.query['hub.verify_token'] || '');
+  const challenge = String(req.query['hub.challenge'] || '');
+  const expected = (process.env.WHATSAPP_CLOUD_VERIFY_TOKEN || WHATSAPP_CLOUD_VERIFY_TOKEN || '').trim();
+  if (mode === 'subscribe' && expected && token === expected) {
+    res.status(200).send(challenge);
+    return;
+  }
+  res.status(403).json({ error: 'Webhook verification failed.' });
+});
+
+app.post('/api/webhooks/whatsapp', async (req: Request, res: Response) => {
+  const rawBody: Buffer | string = (req as any).rawBody || JSON.stringify(req.body || {});
+  const sig = req.get('x-hub-signature-256');
+  if (!verifyMetaWebhookSignature(rawBody, sig)) {
+    res.status(403).json({ error: 'Invalid Meta webhook HMAC signature.' });
+    return;
+  }
+  try {
+    const processed = await processCloudWebhookPayload(req.body);
+    res.status(200).json({ received: true, processed });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Webhook processing error.' });
+  }
+});
+
+// Multi-User Authentication & Admin User/Audit Routes
+app.get('/api/auth/session', (req: Request, res: Response) => {
+  const user: AuthenticatedUser | null = (req as any).authUser || null;
+  const csrfToken: string | null = (req as any).csrfToken || null;
+  res.json({
+    authenticated: Boolean(user),
+    user,
+    csrfToken,
+    dbAuthMigrated: isDbAuthMigrated(),
+  });
+});
+
+app.post('/api/auth/login', loginRateLimiter, async (req: Request, res: Response) => {
+  if (!isTrustedOriginHeader(req.get('origin'), req.get('host'))) {
+    res.status(403).json({ error: 'Cross-origin login rejected.' });
+    return;
+  }
+  const { username, password } = req.body || {};
+  const outcome = await loginWithPassword({
+    username: String(username || ''),
+    password: String(password || ''),
+    ipAddress: req.ip || req.socket.remoteAddress || null,
+    userAgent: req.get('user-agent') || null,
+  });
+  if (!outcome.ok) {
+    const errRes = outcome as { ok: false; status: number; error: string };
+    res.status(errRes.status).json({ error: errRes.error });
+    return;
+  }
+  setAuthCookie(req, res, outcome.rawToken, outcome.maxAgeSec);
+  res.json({
+    success: true,
+    user: outcome.user,
+    csrfToken: outcome.csrfToken,
+    dbAuthMigrated: isDbAuthMigrated(),
+  });
+});
+
+app.post('/api/auth/logout', requireAuth, requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
+  const rawToken: string | undefined = (req as any).sessionRawToken;
+  await revokeSession(rawToken);
+  clearAuthCookie(req, res);
+  recordAuditLog({
+    userId: user.id,
+    username: user.username,
+    userRole: user.role,
+    action: 'AUTH_LOGOUT',
+    ipAddress: req.ip || req.socket.remoteAddress || null,
+  });
+  res.json({ success: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
+  const rawToken: string | undefined = (req as any).sessionRawToken;
+  const { currentPassword, newPassword } = req.body || {};
+  const outcome = await changeOwnPassword({
+    userId: user.id,
+    currentPassword: String(currentPassword || ''),
+    newPassword: String(newPassword || ''),
+    currentRawToken: rawToken,
+  });
+  if (!outcome.ok) {
+    const errRes = outcome as { ok: false; status: number; error: string };
+    res.status(errRes.status).json({ error: errRes.error });
+    return;
+  }
+  recordAuditLog({
+    userId: user.id,
+    username: user.username,
+    userRole: user.role,
+    action: 'PASSWORD_CHANGED',
+    targetType: 'app_users',
+    targetId: String(user.id),
+    ipAddress: req.ip || req.socket.remoteAddress || null,
+  });
+  res.json({ success: true, message: 'Password updated successfully.' });
+});
+
+app.get('/api/admin/users', requireAuth, requireRole(['ADMIN']), async (_req: Request, res: Response) => {
+  try {
+    const users = await listUsersForAdmin();
+    res.json({ users, roles: Array.from(ALL_USER_ROLES) });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to load users.' });
+  }
+});
+
+app.post('/api/admin/users', requireAuth, requireRole(['ADMIN']), requireCsrf, async (req: Request, res: Response) => {
+  const admin: AuthenticatedUser = (req as any).authUser;
+  try {
+    const { username, displayName, email, password, role, assignedStates, assignedTm, mustChangePassword } =
+      req.body || {};
+    const created = await createUserByAdmin({
+      username: String(username || ''),
+      displayName: String(displayName || ''),
+      email: typeof email === 'string' ? email : null,
+      password: String(password || ''),
+      role: String(role || '') as UserRole,
+      assignedStates: Array.isArray(assignedStates) ? assignedStates : [],
+      assignedTm: typeof assignedTm === 'string' ? assignedTm : null,
+      mustChangePassword: mustChangePassword !== undefined ? Boolean(mustChangePassword) : true,
+    });
+    recordAuditLog({
+      userId: admin.id,
+      username: admin.username,
+      userRole: admin.role,
+      action: 'USER_CREATED',
+      targetType: 'app_users',
+      targetId: String(created.id),
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { createdUsername: created.username, role: created.role },
+    });
+    res.status(201).json({ success: true, user: created });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to create user.' });
+  }
+});
+
+app.patch('/api/admin/users/:id', requireAuth, requireRole(['ADMIN']), requireCsrf, async (req: Request, res: Response) => {
+  const admin: AuthenticatedUser = (req as any).authUser;
+  const targetId = Number(req.params.id);
+  if (!Number.isInteger(targetId) || targetId <= 0) {
+    res.status(400).json({ error: 'Invalid user ID.' });
+    return;
+  }
+  try {
+    const { displayName, email, role, assignedStates, assignedTm, isActive, password, mustChangePassword } =
+      req.body || {};
+    const updated = await updateUserByAdmin(targetId, {
+      ...(displayName !== undefined ? { displayName: String(displayName) } : {}),
+      ...(email !== undefined ? { email: typeof email === 'string' ? email : null } : {}),
+      ...(role !== undefined ? { role: String(role) as UserRole } : {}),
+      ...(assignedStates !== undefined ? { assignedStates: Array.isArray(assignedStates) ? assignedStates : [] } : {}),
+      ...(assignedTm !== undefined ? { assignedTm: typeof assignedTm === 'string' ? assignedTm : null } : {}),
+      ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+      ...(password !== undefined && password !== '' ? { password: String(password) } : {}),
+      ...(mustChangePassword !== undefined ? { mustChangePassword: Boolean(mustChangePassword) } : {}),
+    });
+    recordAuditLog({
+      userId: admin.id,
+      username: admin.username,
+      userRole: admin.role,
+      action: 'USER_UPDATED',
+      targetType: 'app_users',
+      targetId: String(targetId),
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { updatedUsername: updated.username, role: updated.role, isActive: updated.isActive },
+    });
+    res.json({ success: true, user: updated });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to update user.' });
+  }
+});
+
+app.get('/api/admin/audit-logs', requireAuth, requireRole(['ADMIN']), async (req: Request, res: Response) => {
+  try {
+    const limit = Number(req.query.limit || 200);
+    const logs = await listAuditLogs(Number.isFinite(limit) ? limit : 200);
+    res.json({ logs });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to load audit logs.' });
+  }
+});
+
+app.use('/api', apiWriteRateLimiter);
+
+// Dedicated DB Verification endpoint (ADMIN only)
+app.get('/api/db-verify', requireAuth, requireRole(['ADMIN']), async (_req: Request, res: Response) => {
   try {
     const audit = await getDbAuditReport(true);
     res.json(audit);
@@ -1589,8 +1894,9 @@ app.get('/api/db-verify', async (_req: Request, res: Response) => {
   }
 });
 
-app.get('/api/telemetry', async (req: Request, res: Response) => {
+app.get('/api/telemetry', requireAuth, refreshRateLimiter, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const forceRefresh = req.query.refresh === 'true';
     const requestedDate = typeof req.query.date === 'string' ? req.query.date.trim() : undefined;
     const data = await getTelemetryData(forceRefresh, requestedDate);
@@ -1599,30 +1905,25 @@ app.get('/api/telemetry', async (req: Request, res: Response) => {
       res.status(503).json({ error: 'PostgreSQL telemetry is unavailable. Verify the database connection and ensure sale_tracker contains data.' });
       return;
     }
-    res.json(data);
+    res.json(scopeTelemetryForUser(data, user));
   } catch (err: any) {
     console.error(`[API] GET ${req.url} - Fatal Error: ${err.message}`);
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/telemetry/invalidate', (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Cache invalidation is only available from this computer.' });
-    return;
-  }
-  cachedTelemetry = null;
-  lastLoadedTime = 0;
+app.post('/api/telemetry/invalidate', requireAuth, requireRole(['ADMIN']), requireCsrf, (_req: Request, res: Response) => {
+  invalidateAllTelemetryCaches();
   res.json({ success: true, message: 'Telemetry cache invalidated.' });
 });
 
-app.get('/api/targets/tm-daily', async (req: Request, res: Response) => {
+app.get('/api/targets/tm-daily', requireAuth, async (req: Request, res: Response) => {
   try {
     if (req.query.refresh === 'true') {
       invalidateTmTargetDailyCache();
     }
     const summary = await loadTmTargetDailyFromFile(
-      path.resolve(__dirname, '..', 'TM Target Daily.xlsx'),
+      path.join(PROJECT_ROOT, 'TM Target Daily.xlsx'),
     );
     if (!summary) {
       res.status(404).json({ error: 'TM Target Daily.xlsx was not found in the workspace root.' });
@@ -1634,16 +1935,48 @@ app.get('/api/targets/tm-daily', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/settings/benchmarks', async (_req: Request, res: Response) => {
+app.post('/api/targets/tm-daily/upload', requireAuth, requireRole(['ADMIN']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
+  try {
+    const { base64Data } = req.body || {};
+    if (!base64Data || typeof base64Data !== 'string') {
+      res.status(400).json({ error: 'Missing Excel file payload.' });
+      return;
+    }
+    const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    const summary = await uploadTmTargetDailyBuffer(
+      buffer,
+      path.join(PROJECT_ROOT, 'TM Target Daily.xlsx'),
+    );
+    invalidateAllTelemetryCaches();
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'TM_TARGETS_UPLOADED',
+      targetType: 'settings',
+      targetId: 'tm_target_daily_cached',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { periodLabel: summary.periodLabel, stationCount: summary.stationCount },
+    });
+    res.json({ success: true, ...summary });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/settings/benchmarks', requireAuth, async (_req: Request, res: Response) => {
   try {
     const excelSummary = await loadTmTargetDailyFromFile(
-      path.resolve(__dirname, '..', 'TM Target Daily.xlsx'),
+      path.join(PROJECT_ROOT, 'TM Target Daily.xlsx'),
     ).catch(() => null);
-    const saved = await loadAppSetting('sales_benchmarks', {
+    const savedMeta = await loadAppSettingWithMeta('sales_benchmarks', {
       tmTargets: {} as Record<string, number>,
       stationTargets: {} as Record<string, number>,
       mtimeMs: 0,
     });
+    const saved = savedMeta.value;
     const excelIsNewer = !saved.mtimeMs || (excelSummary && excelSummary.mtimeMs >= saved.mtimeMs);
     const positiveExcelStationTargets = Object.fromEntries(
       Object.entries(excelSummary?.stationTargetsByErp ?? {}).filter(([, val]) => val > 0),
@@ -1661,7 +1994,9 @@ app.get('/api/settings/benchmarks', async (_req: Request, res: Response) => {
       stationTargets,
       sourceFile: excelSummary?.sourceFile ?? 'TM Target Daily.xlsx',
       periodLabel: excelSummary?.periodLabel ?? 'Monthly Avg. Daily Target',
-      updatedAt: excelSummary?.updatedAt ?? null,
+      updatedAt: savedMeta.updatedAt ?? excelSummary?.updatedAt ?? null,
+      updatedBy: savedMeta.updatedBy ?? null,
+      version: savedMeta.version,
       mtimeMs: excelSummary?.mtimeMs ?? saved.mtimeMs ?? 0,
     });
   } catch (err: any) {
@@ -1669,16 +2004,18 @@ app.get('/api/settings/benchmarks', async (_req: Request, res: Response) => {
   }
 });
 
-app.post('/api/settings/benchmarks', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Benchmark settings are only available from this computer.' });
-    return;
-  }
+app.post('/api/settings/benchmarks', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
+    const expectedVersion =
+      req.body?.expectedVersion !== undefined && Number.isFinite(Number(req.body.expectedVersion))
+        ? Number(req.body.expectedVersion)
+        : undefined;
+
     if (req.body?.resetToExcel === true) {
       invalidateTmTargetDailyCache();
       const excelSummary = await loadTmTargetDailyFromFile(
-        path.resolve(__dirname, '..', 'TM Target Daily.xlsx'),
+        path.join(PROJECT_ROOT, 'TM Target Daily.xlsx'),
       );
       const positiveExcelStationTargets = Object.fromEntries(
         Object.entries(excelSummary?.stationTargetsByErp ?? {}).filter(([, val]) => val > 0),
@@ -1688,12 +2025,24 @@ app.post('/api/settings/benchmarks', async (req: Request, res: Response) => {
         stationTargets: positiveExcelStationTargets,
         mtimeMs: excelSummary?.mtimeMs ?? Date.now(),
       };
-      await saveAppSetting('sales_benchmarks', payload);
-      cachedTelemetry = null;
-      lastLoadedTime = 0;
+      const savedMeta = await saveAppSettingWithMeta('sales_benchmarks', payload, {
+        expectedVersion,
+        updatedBy: user.username,
+      });
+      invalidateAllTelemetryCaches();
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userRole: user.role,
+        action: 'BENCHMARKS_RESET_TO_EXCEL',
+        targetType: 'settings',
+        targetId: 'sales_benchmarks',
+        ipAddress: req.ip || req.socket.remoteAddress || null,
+      });
       res.json({
         success: true,
         ...payload,
+        version: savedMeta.version,
         tmTotalTargets: excelSummary?.tmTotalDailyTargets ?? {},
         periodLabel: excelSummary?.periodLabel ?? 'Monthly Avg. Daily Target',
       });
@@ -1701,8 +2050,13 @@ app.post('/api/settings/benchmarks', async (req: Request, res: Response) => {
     }
 
     const { tmTargets, stationTargets } = req.body || {};
-    const validTmTargets: Record<string, number> = {};
-    const validStationTargets: Record<string, number> = {};
+    const currentMeta = await loadAppSettingWithMeta('sales_benchmarks', {
+      tmTargets: {} as Record<string, number>,
+      stationTargets: {} as Record<string, number>,
+      mtimeMs: 0,
+    });
+    const validTmTargets: Record<string, number> = { ...(currentMeta.value?.tmTargets || {}) };
+    const validStationTargets: Record<string, number> = { ...(currentMeta.value?.stationTargets || {}) };
     if (tmTargets && typeof tmTargets === 'object' && !Array.isArray(tmTargets)) {
       for (const [k, v] of Object.entries(tmTargets)) {
         const num = Number(v);
@@ -1720,65 +2074,40 @@ app.post('/api/settings/benchmarks', async (req: Request, res: Response) => {
       stationTargets: validStationTargets,
       mtimeMs: Date.now(),
     };
-    await saveAppSetting('sales_benchmarks', payload);
-    cachedTelemetry = null;
-    lastLoadedTime = 0;
-    res.json({ success: true, ...payload });
+    const savedMeta = await saveAppSettingWithMeta('sales_benchmarks', payload, {
+      expectedVersion,
+      updatedBy: user.username,
+    });
+    invalidateAllTelemetryCaches();
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'BENCHMARKS_UPDATED',
+      targetType: 'settings',
+      targetId: 'sales_benchmarks',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { tmCount: Object.keys(validTmTargets).length, stationCount: Object.keys(validStationTargets).length },
+    });
+    res.json({ success: true, ...payload, version: savedMeta.version });
   } catch (err: any) {
+    if (err instanceof SettingsVersionConflictError) {
+      res.status(409).json({ error: err.message, currentVersion: err.currentVersion });
+      return;
+    }
     res.status(500).json({ error: err.message });
   }
 });
 
-function isDispatchAuthorized(req: Request, requiredHeader: string): boolean {
-  const remoteAddress = req.socket.remoteAddress || '';
-  const normalizedAddress = remoteAddress.startsWith('::ffff:')
-    ? remoteAddress.slice('::ffff:'.length)
-    : remoteAddress;
-  const isLoopback = normalizedAddress === '::1' || normalizedAddress.startsWith('127.');
-  if (!isLoopback) {
-    return false;
-  }
-
-  const hasValidHeader =
-    req.get(requiredHeader) === 'authorized-client' ||
-    req.get('x-go-gas-whatsapp-request') === 'authorized-client' ||
-    req.get('x-go-gas-email-request') === 'authorized-client';
-
-  if (!hasValidHeader) {
-    return false;
-  }
-
-  const origin = req.get('origin');
-  if (!origin) {
-    return true;
-  }
-
-  try {
-    const parsedOrigin = new URL(origin);
-    const host = req.get('host') || '';
-    const hostname = parsedOrigin.hostname.replace(/^\[|\]$/g, '');
-    return (
-      parsedOrigin.host === host ||
-      (APP_TRUSTED_HOST_SUFFIXES.length > 0 &&
-        APP_TRUSTED_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix)))
-    );
-  } catch {
-    return false;
-  }
-}
-
-app.get('/api/email/status', (_req: Request, res: Response) => {
+app.get('/api/email/status', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), (_req: Request, res: Response) => {
   res.json({
     ...getEmailConfigStatus(),
     scheduleLabel: EMAIL_SCHEDULE_LABEL,
   });
 });
 
-app.post('/api/email/config', (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Email configuration is only available from this computer.' });
-    return;
-  }
+app.post('/api/email/config', requireAuth, requireRole(['ADMIN']), requireCsrf, (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
     const { senderEmail, recipientEmails, ccEmails, appPassword } = req.body || {};
     const sender = typeof senderEmail === 'string' ? senderEmail.trim() : '';
@@ -1805,6 +2134,16 @@ app.post('/api/email/config', (req: Request, res: Response) => {
       recipientEmails: recipients.join(', '),
       ...(ccList !== undefined ? { ccEmails: ccList.join(', ') } : {}),
       appPassword: typeof appPassword === 'string' && appPassword.trim() ? appPassword.trim() : undefined,
+    }, user.username);
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'EMAIL_CONFIG_UPDATED',
+      targetType: 'settings',
+      targetId: 'email_config',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { senderEmail: sender, recipientCount: recipients.length },
     });
     res.json({
       ...getEmailConfigStatus(),
@@ -1820,71 +2159,200 @@ export interface StationActionRecord {
   status: 'Open' | 'Tanker Dispatched' | 'Dispenser Maintenance' | 'Stock Confirmed' | 'Resolved';
   note: string;
   updatedAt: string;
+  version?: number;
+  updatedBy?: string;
 }
 
-app.get('/api/station-actions', async (req: Request, res: Response) => {
+app.get('/api/station-actions', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
       ? req.query.date
-      : cachedTelemetry?.date || new Date().toISOString().slice(0, 10);
-    const store = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>('station_action_tracker', {});
-    res.json({
-      date: requestedDate,
-      actions: store[requestedDate] || {},
-    });
+      : getLatestCachedDate() || new Date().toISOString().slice(0, 10);
+    const actions = await loadStationActionsForDate(requestedDate);
+    if (user.role === 'ADMIN' || user.role === 'EXECUTIVE') {
+      res.json({ date: requestedDate, actions });
+      return;
+    }
+    const telemetry = await getTelemetryData(false, requestedDate).catch(() => null);
+    if (!telemetry?.all_stations) {
+      res.json({ date: requestedDate, actions });
+      return;
+    }
+    const allowedErps = new Set(
+      scopeTelemetryForUser(telemetry, user).all_stations.map((s) => s.erp_code.trim().toUpperCase()),
+    );
+    const scopedActions: Record<string, StationActionRecord> = {};
+    for (const [erp, entry] of Object.entries(actions)) {
+      if (allowedErps.has(erp.trim().toUpperCase())) {
+        scopedActions[erp] = entry;
+      }
+    }
+    res.json({ date: requestedDate, actions: scopedActions });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/station-actions', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
-    res.status(403).json({ error: 'Station action updates are only available from this computer.' });
-    return;
-  }
+app.post('/api/station-actions', requireAuth, requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
-    const { date, erp_code, status, note } = req.body || {};
+    const { date, erp_code, status, note, expectedVersion } = req.body || {};
     const dateKey = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
       ? date
-      : cachedTelemetry?.date || new Date().toISOString().slice(0, 10);
-    const code = String(erp_code || '').trim();
+      : getLatestCachedDate() || new Date().toISOString().slice(0, 10);
+    const code = String(erp_code || '').trim().toUpperCase();
     if (!code) {
       res.status(400).json({ error: 'Station ERP code is required.' });
       return;
     }
-    const allowedStatuses = new Set(['Open', 'Tanker Dispatched', 'Dispenser Maintenance', 'Stock Confirmed', 'Resolved']);
-    const normalizedStatus = allowedStatuses.has(status) ? status : 'Open';
-    const store = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>('station_action_tracker', {});
-    const dateMap = { ...(store[dateKey] || {}) };
-    const entry: StationActionRecord = {
-      status: normalizedStatus,
-      note: typeof note === 'string' ? note.trim().slice(0, 200) : (dateMap[code]?.note || ''),
-      updatedAt: new Date().toISOString(),
-    };
-    dateMap[code] = entry;
-    const nextStore: Record<string, Record<string, StationActionRecord>> = {
-      ...store,
-      [dateKey]: dateMap,
-    };
-    // Keep most recent 45 dates so settings payload stays compact
-    const sortedDates = Object.keys(nextStore).sort();
-    while (sortedDates.length > 45) {
-      const oldest = sortedDates.shift();
-      if (oldest) delete nextStore[oldest];
+
+    if (user.role !== 'ADMIN' && user.role !== 'EXECUTIVE') {
+      const telemetry = await getTelemetryData(false, dateKey).catch(() => null);
+      const station = telemetry?.all_stations?.find(
+        (s: StationRecord) => s.erp_code.trim().toUpperCase() === code,
+      );
+      if (!station || !canUserAccessStation(user, station)) {
+        res.status(403).json({ error: `Access denied to update station ${code}.` });
+        return;
+      }
     }
-    await saveAppSetting('station_action_tracker', nextStore);
-    cachedTelemetry = null;
-    lastLoadedTime = 0;
-    res.json({ success: true, date: dateKey, erp_code: code, entry });
+
+    const allowedStatuses = new Set(['Open', 'Tanker Dispatched', 'Dispenser Maintenance', 'Stock Confirmed', 'Resolved']);
+    const normalizedStatus = (allowedStatuses.has(status) ? status : 'Open') as StationActionRecord['status'];
+    const cleanNote = typeof note === 'string' ? note.trim().slice(0, 200) : '';
+    const nowIso = new Date().toISOString();
+    const expectedVer =
+      expectedVersion !== undefined && Number.isFinite(Number(expectedVersion))
+        ? Number(expectedVersion)
+        : undefined;
+
+    let savedEntry: StationActionRecord | null = null;
+
+    if (isLoaderConfigured()) {
+      try {
+        const existingRows = await query<{ version: number; note: string }>(
+          'SELECT version, note FROM public.station_actions WHERE sale_date = $1::date AND erp_code = $2 LIMIT 1',
+          [dateKey, code],
+        );
+        const finalNote = typeof note === 'string' ? cleanNote : (existingRows[0]?.note || '');
+        if (existingRows.length > 0) {
+          const currentVer = Number(existingRows[0].version || 1);
+          if (expectedVer !== undefined && currentVer !== expectedVer) {
+            res.status(409).json({
+              error: `Station ${code} action was updated by another user (current version: ${currentVer}). Refresh and retry.`,
+              currentVersion: currentVer,
+            });
+            return;
+          }
+          const updated = await queryLoader<{
+            status: StationActionRecord['status'];
+            note: string;
+            version: number;
+            updated_by: string | null;
+            updated_at: string;
+          }>(
+            `UPDATE public.station_actions
+             SET status = $3, note = $4, version = $5, updated_by = $6, updated_at = NOW()
+             WHERE sale_date = $1::date AND erp_code = $2 AND version = $7
+             RETURNING status, note, version, updated_by, updated_at`,
+            [dateKey, code, normalizedStatus, finalNote, currentVer + 1, user.username, currentVer],
+          );
+          if (updated.length === 0) {
+            res.status(409).json({ error: `Concurrent modification detected for station ${code}. Refresh and retry.` });
+            return;
+          }
+          savedEntry = {
+            status: updated[0].status,
+            note: updated[0].note,
+            version: Number(updated[0].version),
+            updatedBy: updated[0].updated_by || user.username,
+            updatedAt: updated[0].updated_at || nowIso,
+          };
+        } else {
+          const inserted = await queryLoader<{
+            status: StationActionRecord['status'];
+            note: string;
+            version: number;
+            updated_by: string | null;
+            updated_at: string;
+          }>(
+            `INSERT INTO public.station_actions (sale_date, erp_code, status, note, version, updated_by, updated_at)
+             VALUES ($1::date, $2, $3, $4, 1, $5, NOW())
+             RETURNING status, note, version, updated_by, updated_at`,
+            [dateKey, code, normalizedStatus, finalNote, user.username],
+          );
+          savedEntry = {
+            status: inserted[0]?.status || normalizedStatus,
+            note: inserted[0]?.note || finalNote,
+            version: Number(inserted[0]?.version || 1),
+            updatedBy: inserted[0]?.updated_by || user.username,
+            updatedAt: inserted[0]?.updated_at || nowIso,
+          };
+        }
+      } catch (err: any) {
+        const codeErr = String(err?.code || '');
+        if (codeErr !== '42P01' && !/relation\s+"?(?:public\.)?station_actions"?\s+does not exist/i.test(String(err?.message || ''))) {
+          throw err;
+        }
+      }
+    }
+
+    if (!savedEntry) {
+      const storeMeta = await loadAppSettingWithMeta<Record<string, Record<string, StationActionRecord>>>(
+        'station_action_tracker',
+        {},
+        true,
+      );
+      const store = storeMeta.value || {};
+      const dateMap = { ...(store[dateKey] || {}) };
+      const existing = dateMap[code];
+      const nextVer = (existing?.version ?? 0) + 1;
+      if (expectedVer !== undefined && existing?.version !== undefined && existing.version !== expectedVer) {
+        res.status(409).json({
+          error: `Station ${code} action was updated by another user (current version: ${existing.version}).`,
+          currentVersion: existing.version,
+        });
+        return;
+      }
+      savedEntry = {
+        status: normalizedStatus,
+        note: typeof note === 'string' ? cleanNote : (existing?.note || ''),
+        updatedAt: nowIso,
+        version: nextVer,
+        updatedBy: user.username,
+      };
+      dateMap[code] = savedEntry;
+      const nextStore: Record<string, Record<string, StationActionRecord>> = { ...store, [dateKey]: dateMap };
+      const sortedDates = Object.keys(nextStore).sort();
+      while (sortedDates.length > 45) {
+        const oldest = sortedDates.shift();
+        if (oldest) delete nextStore[oldest];
+      }
+      await saveAppSetting('station_action_tracker', nextStore, user.username);
+    }
+
+    invalidateAllTelemetryCaches();
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'STATION_ACTION_UPDATED',
+      targetType: 'station_actions',
+      targetId: `${dateKey}:${code}`,
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { status: savedEntry.status, version: savedEntry.version },
+    });
+    res.json({ success: true, date: dateKey, erp_code: code, entry: savedEntry });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // Territory Manager WhatsApp Directory & Personalized Brief Dispatch
-app.get('/api/tm-contacts', async (_req: Request, res: Response) => {
+app.get('/api/tm-contacts', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), async (_req: Request, res: Response) => {
   try {
-    const data = await loadAppSetting<{
+    const meta = await loadAppSettingWithMeta<{
       contacts: Record<string, string>;
       autoSendDaily: boolean;
       autoOnlyBelowTarget: boolean;
@@ -1893,19 +2361,16 @@ app.get('/api/tm-contacts', async (_req: Request, res: Response) => {
       autoSendDaily: false,
       autoOnlyBelowTarget: true,
     });
-    res.json(data);
+    res.json({ ...meta.value, version: meta.version, updatedBy: meta.updatedBy });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/tm-contacts', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
-    res.status(403).json({ error: 'TM contact updates are only available from this computer.' });
-    return;
-  }
+app.post('/api/tm-contacts', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
-    const { contacts, autoSendDaily, autoOnlyBelowTarget } = req.body || {};
+    const { contacts, autoSendDaily, autoOnlyBelowTarget, expectedVersion } = req.body || {};
     const sanitized: Record<string, string> = {};
     if (contacts && typeof contacts === 'object' && !Array.isArray(contacts)) {
       for (const [tmName, rawPhone] of Object.entries(contacts)) {
@@ -1923,18 +2388,34 @@ app.post('/api/tm-contacts', async (req: Request, res: Response) => {
       autoSendDaily: Boolean(autoSendDaily),
       autoOnlyBelowTarget: autoOnlyBelowTarget !== undefined ? Boolean(autoOnlyBelowTarget) : true,
     };
-    await saveAppSetting('tm_whatsapp_contacts', payload);
-    res.json({ success: true, ...payload });
+    const savedMeta = await saveAppSettingWithMeta('tm_whatsapp_contacts', payload, {
+      expectedVersion:
+        expectedVersion !== undefined && Number.isFinite(Number(expectedVersion))
+          ? Number(expectedVersion)
+          : undefined,
+      updatedBy: user.username,
+    });
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'TM_CONTACTS_UPDATED',
+      targetType: 'settings',
+      targetId: 'tm_whatsapp_contacts',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { tmCount: Object.keys(sanitized).length, autoSendDaily: payload.autoSendDaily },
+    });
+    res.json({ success: true, ...payload, version: savedMeta.version });
   } catch (err: any) {
+    if (err instanceof SettingsVersionConflictError) {
+      res.status(409).json({ error: err.message, currentVersion: err.currentVersion });
+      return;
+    }
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
-    res.status(403).json({ error: 'WhatsApp dispatch is only available from this computer.' });
-    return;
-  }
+app.post('/api/whatsapp/send-tm-brief', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
   if (whatsappSendInProgress) {
     res.status(409).json({ error: 'Another WhatsApp dispatch is currently in progress.' });
     return;
@@ -1960,6 +2441,11 @@ app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
         e,
       ]),
     );
+    const dispatchMsg = async (msgText: string, targets: string[]) =>
+      isWorkerClientMode()
+        ? (await callWhatsAppWorker('POST', '/internal/send', { type: 'briefing', message: msgText, recipients: targets })).data
+        : await sendWhatsAppMessage('briefing', msgText, targets);
+
     if (batchMode === 'below_target' || batchMode === 'all_mapped') {
       const tmSummaries = new Map<string, any>(
         (telemetry.tm_summary || []).map((t: any) => [t.tm, t]),
@@ -1991,7 +2477,7 @@ app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
           periodLabel,
           gamificationByTm.get(tmName.trim().toLowerCase()),
         );
-        await sendWhatsAppMessage('briefing', brief, [parsed[0]]);
+        await dispatchMsg(brief, [parsed[0]]);
         sentCount++;
         if (sentCount < entries.length) {
           await new Promise((r) => setTimeout(r, 1200));
@@ -2027,7 +2513,7 @@ app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
       periodLabel,
       gamificationByTm.get(tmName.trim().toLowerCase()),
     );
-    const result = await sendWhatsAppMessage('briefing', brief, [parsedPhones[0]]);
+    const result = await dispatchMsg(brief, [parsedPhones[0]]);
     lastWhatsAppSentAt = Date.now();
     res.json({
       success: true,
@@ -2043,11 +2529,7 @@ app.post('/api/whatsapp/send-tm-brief', async (req: Request, res: Response) => {
 });
 
 // In-App Daily Sales Excel Dry-Run Preview & Transactional Ingestion
-app.post('/api/sales/preview', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Sales workbook upload is only available from this computer.' });
-    return;
-  }
+app.post('/api/sales/preview', requireAuth, requireRole(['ADMIN']), requireCsrf, async (req: Request, res: Response) => {
   try {
     const { fileName, base64Data } = req.body || {};
     if (!base64Data || typeof base64Data !== 'string') {
@@ -2077,8 +2559,9 @@ export function createSalesIngestHandler(deps: SalesIngestRouteDeps = {}) {
   const scheduleRefresh = deps.scheduleRefresh ?? ((saleDate: string) => schedulePostIngestRefresh(saleDate));
 
   return async (req: Request, res: Response) => {
-    if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-      res.status(403).json({ error: 'Sales workbook ingestion is only available from this computer.' });
+    const user: AuthenticatedUser | undefined = (req as any).authUser;
+    if (!user || user.role !== 'ADMIN') {
+      res.status(403).json({ error: 'Sales workbook ingestion requires ADMIN authentication.' });
       return;
     }
     try {
@@ -2100,7 +2583,7 @@ export function createSalesIngestHandler(deps: SalesIngestRouteDeps = {}) {
       // Compute <5s Instant Ingestion Verdict with PG prior-day + MTD context (zero forecast/Gemini blocking)
       const [verdictCtx, tmTargetDaily] = await Promise.all([
         loadVerdictContext(result.saleDate).catch(() => ({ priorRows: [], mtdByErp: {} })),
-        loadTmTargets(path.resolve(__dirname, '..', 'TM Target Daily.xlsx')).catch(() => null),
+        loadTmTargets(path.join(PROJECT_ROOT, 'TM Target Daily.xlsx')).catch(() => null),
       ]);
       const tmMonthlyTargets: Record<string, number> = {};
       if (tmTargetDaily) {
@@ -2130,11 +2613,23 @@ export function createSalesIngestHandler(deps: SalesIngestRouteDeps = {}) {
         startedAtMs,
       });
 
-      cachedTelemetry = null;
-      lastLoadedTime = 0;
-      // Trigger non-blocking background telemetry + forecast + action ledger + Gemini warmup
-      // shared in telemetryInFlight so subsequent GET /api/telemetry awaits it cleanly.
+      invalidateAllTelemetryCaches();
       void scheduleRefresh(result.saleDate);
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userRole: user.role,
+        action: 'SALES_INGESTED',
+        targetType: 'sale_tracker',
+        targetId: result.saleDate,
+        ipAddress: req.ip || req.socket.remoteAddress || null,
+        details: {
+          fileName: result.fileName,
+          insertedRows: result.insertedRows,
+          replacedRows: result.replacedRows,
+          totalSaleQty: result.totalSaleQty,
+        },
+      });
 
       // Stamp total HTTP processing time immediately before res.json
       verdict.elapsedMs = Math.max(1, Date.now() - startedAtMs);
@@ -2151,16 +2646,10 @@ export function createSalesIngestHandler(deps: SalesIngestRouteDeps = {}) {
   };
 }
 
-app.post('/api/sales/ingest', createSalesIngestHandler());
+app.post('/api/sales/ingest', requireAuth, requireRole(['ADMIN']), requireCsrf, createSalesIngestHandler());
 
-app.post('/api/alerts/dispatch-now', async (req: Request, res: Response) => {
-  if (
-    !isDispatchAuthorized(req, 'x-go-gas-email-request') &&
-    !isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')
-  ) {
-    res.status(403).json({ error: 'Instant alert dispatch is only available from this computer.' });
-    return;
-  }
+app.post('/api/alerts/dispatch-now', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
     const requestedDate =
       typeof req.body?.saleDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.saleDate)
@@ -2196,7 +2685,7 @@ app.post('/api/alerts/dispatch-now', async (req: Request, res: Response) => {
       if (!waStatus.enabled) {
         return { ok: false, status: 'disabled', message: 'WhatsApp sending is disabled in .env.' };
       }
-      if (!waStatus.connected) {
+      if (!waStatus.connected && !isWorkerClientMode()) {
         return {
           ok: false,
           status: 'disconnected',
@@ -2206,7 +2695,9 @@ app.post('/api/alerts/dispatch-now', async (req: Request, res: Response) => {
       const waMessage = verdictPayload
         ? formatIngestionVerdictWhatsApp(verdictPayload)
         : buildExecutiveWhatsAppMessage(telemetry);
-      const waResult = await sendWhatsAppMessage('briefing', waMessage);
+      const waResult = isWorkerClientMode()
+        ? (await callWhatsAppWorker('POST', '/internal/send', { type: 'briefing', message: waMessage })).data
+        : await sendWhatsAppMessage('briefing', waMessage);
       lastWhatsAppSentAt = Date.now();
       return {
         ok: true,
@@ -2256,6 +2747,17 @@ app.post('/api/alerts/dispatch-now', async (req: Request, res: Response) => {
               emailSettled.reason instanceof Error ? emailSettled.reason.message : String(emailSettled.reason),
           };
 
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'ALERT_DISPATCHED',
+      targetType: 'alerts',
+      targetId: telemetry.date,
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { whatsappOk: whatsapp.ok, emailOk: email.ok },
+    });
+
     res.json({
       success: Boolean(whatsapp.ok || email.ok),
       saleDate: telemetry.date,
@@ -2267,12 +2769,26 @@ app.post('/api/alerts/dispatch-now', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/action-ledger', async (req: Request, res: Response) => {
+app.get('/api/action-ledger', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const requestedDate =
       typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
         ? req.query.date
-        : cachedTelemetry?.date;
+        : getLatestCachedDate();
+    if (user.role === 'ADMIN' || user.role === 'EXECUTIVE') {
+      const summary = await loadActionLedgerSummary(requestedDate);
+      res.json(summary);
+      return;
+    }
+    const telemetry = await getTelemetryData(false, requestedDate);
+    if (telemetry) {
+      const scoped = scopeTelemetryForUser(telemetry, user);
+      if (scoped.action_ledger) {
+        res.json(scoped.action_ledger);
+        return;
+      }
+    }
     const summary = await loadActionLedgerSummary(requestedDate);
     res.json(summary);
   } catch (err: any) {
@@ -2281,11 +2797,11 @@ app.get('/api/action-ledger', async (req: Request, res: Response) => {
 });
 
 // Editable Holiday Calendar (.xlsx) API Endpoints
-app.get('/api/holidays', (_req: Request, res: Response) => {
+app.get('/api/holidays', requireAuth, (_req: Request, res: Response) => {
   res.json(getHolidayCalendarSummary());
 });
 
-app.get('/api/holidays/download', async (_req: Request, res: Response) => {
+app.get('/api/holidays/download', requireAuth, async (_req: Request, res: Response) => {
   try {
     await ensureAndLoadHolidayCalendarExcel();
     res.setHeader(
@@ -2299,11 +2815,8 @@ app.get('/api/holidays/download', async (_req: Request, res: Response) => {
   }
 });
 
-app.post('/api/holidays/upload', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Holiday Calendar upload is only available from this computer.' });
-    return;
-  }
+app.post('/api/holidays/upload', requireAuth, requireRole(['ADMIN']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
     const { base64Data } = req.body || {};
     if (!base64Data || typeof base64Data !== 'string') {
@@ -2314,8 +2827,17 @@ app.post('/api/holidays/upload', async (req: Request, res: Response) => {
     const buffer = Buffer.from(cleanBase64, 'base64');
     const summary = await uploadHolidayCalendarBuffer(buffer);
     clearWalkForwardCache();
-    cachedTelemetry = null;
-    lastLoadedTime = 0;
+    invalidateAllTelemetryCaches();
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'HOLIDAY_CALENDAR_UPLOADED',
+      targetType: 'settings',
+      targetId: 'holiday_calendar_entries',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { totalHolidays: summary.totalHolidays },
+    });
     res.json({
       success: true,
       ...summary,
@@ -2327,16 +2849,18 @@ app.post('/api/holidays/upload', async (req: Request, res: Response) => {
 });
 
 // Weekly Executive Board Digest Endpoints (.xlsx, Email, WhatsApp)
-app.get('/api/weekly-digest/xlsx', async (req: Request, res: Response) => {
+app.get('/api/weekly-digest/xlsx', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
       ? req.query.date
       : undefined;
-    const telemetry = await getTelemetryData(false, requestedDate);
-    if (!telemetry) {
+    const rawTelemetry = await getTelemetryData(false, requestedDate);
+    if (!rawTelemetry) {
       res.status(503).send('No telemetry available');
       return;
     }
+    const telemetry = scopeTelemetryForUser(rawTelemetry, user);
     const buf = await buildWeeklyBoardWorkbookBuffer(telemetry);
     res.setHeader(
       'Content-Type',
@@ -2352,11 +2876,8 @@ app.get('/api/weekly-digest/xlsx', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/weekly-digest/send-email', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Weekly digest email dispatch is only available from this computer.' });
-    return;
-  }
+app.post('/api/weekly-digest/send-email', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
     const telemetry = await getTelemetryData(true);
     if (!telemetry) {
@@ -2374,6 +2895,15 @@ app.post('/api/weekly-digest/send-email', async (req: Request, res: Response) =>
     });
     const result = await sendWeeklyExecutiveDigest(telemetry, summary, workbookBuf, pdfBuf);
     const ccSuffix = result.ccCount ? ` (+ ${result.ccCount} CC)` : '';
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'WEEKLY_DIGEST_EMAILED',
+      targetType: 'email',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { recipientCount: result.recipientCount },
+    });
     res.json({
       success: true,
       message: `Weekly Executive Board Digest (.xlsx + .pdf) emailed to ${result.recipientCount} recipient(s)${ccSuffix}.`,
@@ -2383,11 +2913,8 @@ app.post('/api/weekly-digest/send-email', async (req: Request, res: Response) =>
   }
 });
 
-app.post('/api/weekly-digest/send-whatsapp', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
-    res.status(403).json({ error: 'Weekly digest WhatsApp dispatch is only available from this computer.' });
-    return;
-  }
+app.post('/api/weekly-digest/send-whatsapp', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
     const telemetry = await getTelemetryData(true);
     if (!telemetry) {
@@ -2396,7 +2923,18 @@ app.post('/api/weekly-digest/send-whatsapp', async (req: Request, res: Response)
     }
     const summary = telemetry.weekly_digest || computeWeeklyExecutiveDigest(telemetry);
     const message = buildWeeklyWhatsAppDigest(summary);
-    const result = await sendWhatsAppMessage('briefing', message);
+    const result = isWorkerClientMode()
+      ? (await callWhatsAppWorker('POST', '/internal/send', { type: 'briefing', message })).data
+      : await sendWhatsAppMessage('briefing', message);
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'WEEKLY_DIGEST_WHATSAPP',
+      targetType: 'whatsapp',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { recipientCount: result.recipientCount },
+    });
     res.json({
       success: true,
       message: `Weekly Board Digest sent via WhatsApp to ${result.recipientCount} recipient(s).`,
@@ -2406,11 +2944,8 @@ app.post('/api/weekly-digest/send-whatsapp', async (req: Request, res: Response)
   }
 });
 
-app.post('/api/email/send', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'Email sending is only available from this computer.' });
-    return;
-  }
+app.post('/api/email/send', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   if (emailSendInProgress) {
     res.status(409).json({ error: 'An executive briefing email is already being sent.' });
     return;
@@ -2431,6 +2966,16 @@ app.post('/api/email/send', async (req: Request, res: Response) => {
     const result = await sendExecutiveBriefing(telemetry);
     lastEmailSentAt = Date.now();
     const ccSuffix = result.ccCount ? ` (+ ${result.ccCount} CC)` : '';
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'EXECUTIVE_EMAIL_SENT',
+      targetType: 'email',
+      targetId: telemetry.date,
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { recipientCount: result.recipientCount },
+    });
     res.json({
       message: `Executive briefing sent to ${result.recipientCount} configured recipient(s)${ccSuffix}.`,
       date: telemetry.date,
@@ -2445,19 +2990,35 @@ app.post('/api/email/send', async (req: Request, res: Response) => {
 });
 
 // WhatsApp API Endpoints
-app.get('/api/whatsapp/status', (_req: Request, res: Response) => {
+app.get('/api/whatsapp/status', requireAuth, async (_req: Request, res: Response) => {
+  if (isWorkerClientMode()) {
+    try {
+      const workerRes = await callWhatsAppWorker('GET', '/internal/status');
+      res.status(workerRes.status).json(workerRes.data);
+      return;
+    } catch {
+      // Fallback to local config visibility
+    }
+  }
   res.json(getWhatsAppStatus());
 });
 
-app.get('/api/whatsapp/logs', (_req: Request, res: Response) => {
-  res.json({ logs: getWhatsAppAuditLog() });
+app.get('/api/whatsapp/logs', requireAuth, requireRole(['ADMIN', 'EXECUTIVE', 'LOGISTICS']), async (_req: Request, res: Response) => {
+  if (isWorkerClientMode()) {
+    try {
+      const workerRes = await callWhatsAppWorker('GET', '/internal/logs');
+      res.status(workerRes.status).json(workerRes.data);
+      return;
+    } catch {
+      // Fallback to DB/memory logs
+    }
+  }
+  const dbLogs = await loadWhatsAppDispatchLogsFromDb(25);
+  res.json({ logs: dbLogs.length > 0 ? dbLogs : getWhatsAppAuditLog() });
 });
 
-app.post('/api/whatsapp/send-briefing', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
-    res.status(403).json({ error: 'WhatsApp dispatch is only available from this computer.' });
-    return;
-  }
+app.post('/api/whatsapp/send-briefing', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   if (whatsappSendInProgress) {
     res.status(409).json({ error: 'A WhatsApp message is already being dispatched.' });
     return;
@@ -2476,8 +3037,20 @@ app.post('/api/whatsapp/send-briefing', async (req: Request, res: Response) => {
     }
 
     const message = buildExecutiveWhatsAppMessage(telemetry);
-    const result = await sendWhatsAppMessage('briefing', message);
+    const result = isWorkerClientMode()
+      ? (await callWhatsAppWorker('POST', '/internal/send', { type: 'briefing', message })).data
+      : await sendWhatsAppMessage('briefing', message);
     lastWhatsAppSentAt = Date.now();
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'WHATSAPP_BRIEFING_SENT',
+      targetType: 'whatsapp',
+      targetId: telemetry.date,
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { recipientCount: result.recipientCount },
+    });
     res.json({
       message: result.message,
       recipientCount: result.recipientCount,
@@ -2492,11 +3065,8 @@ app.post('/api/whatsapp/send-briefing', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/whatsapp/send-dispatch', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
-    res.status(403).json({ error: 'WhatsApp dispatch is only available from this computer.' });
-    return;
-  }
+app.post('/api/whatsapp/send-dispatch', requireAuth, requireRole(['ADMIN', 'EXECUTIVE', 'LOGISTICS']), requireCsrf, async (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   if (whatsappSendInProgress) {
     res.status(409).json({ error: 'A WhatsApp message is already being dispatched.' });
     return;
@@ -2558,8 +3128,20 @@ app.post('/api/whatsapp/send-dispatch', async (req: Request, res: Response) => {
       .sort((a: any, b: any) => a.station.days_left - b.station.days_left);
 
     const message = buildTankerDispatchWhatsAppMessage(telemetry, candidates);
-    const result = await sendWhatsAppMessage('dispatch', message);
+    const result = isWorkerClientMode()
+      ? (await callWhatsAppWorker('POST', '/internal/send', { type: 'dispatch', message })).data
+      : await sendWhatsAppMessage('dispatch', message);
     lastWhatsAppSentAt = Date.now();
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'WHATSAPP_DISPATCH_SENT',
+      targetType: 'whatsapp',
+      targetId: telemetry.date,
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { recipientCount: result.recipientCount },
+    });
     res.json({
       message: result.message,
       recipientCount: result.recipientCount,
@@ -2575,15 +3157,12 @@ app.post('/api/whatsapp/send-dispatch', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/whatsapp/send-test', async (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-whatsapp-request')) {
-    res.status(403).json({ error: 'WhatsApp test dispatch is only available from this computer.' });
-    return;
-  }
-
+app.post('/api/whatsapp/send-test', requireAuth, requireRole(['ADMIN']), requireCsrf, async (_req: Request, res: Response) => {
   try {
     const testMessage = `*🔔 GO GAS SYSTEM TEST DISPATCH*\nTime: ${new Date().toLocaleString('en-IN')}\nStatus: Telemetry engine operational and connected.`;
-    const result = await sendWhatsAppMessage('test', testMessage);
+    const result = isWorkerClientMode()
+      ? (await callWhatsAppWorker('POST', '/internal/send', { type: 'test', message: testMessage })).data
+      : await sendWhatsAppMessage('test', testMessage);
     res.json({ message: result.message, recipientCount: result.recipientCount });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -2591,29 +3170,32 @@ app.post('/api/whatsapp/send-test', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/analysis', async (_req: Request, res: Response) => {
+app.get('/api/analysis', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const telemetry = await getTelemetryData();
     if (!telemetry) {
       res.status(503).json({ error: 'Telemetry unavailable' });
       return;
     }
-    res.json(telemetry.comprehensive_analysis);
+    const scoped = scopeTelemetryForUser(telemetry, user);
+    if (user.role === 'ADMIN' || user.role === 'EXECUTIVE') {
+      res.json((scoped as any).comprehensive_analysis ?? runComprehensiveAnalysis(scoped.all_stations));
+      return;
+    }
+    res.json(runComprehensiveAnalysis(scoped.all_stations));
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // Report 33: AI Strategic Decision & Growth Potential Advisor (Google Gemini + Proof Verifier)
-app.get('/api/recommendations/config', (_req: Request, res: Response) => {
+app.get('/api/recommendations/config', requireAuth, (_req: Request, res: Response) => {
   res.json(getAiAdvisorConfigStatus());
 });
 
-app.post('/api/recommendations/config', (req: Request, res: Response) => {
-  if (!isDispatchAuthorized(req, 'x-go-gas-email-request')) {
-    res.status(403).json({ error: 'AI Advisor configuration is only available from this computer.' });
-    return;
-  }
+app.post('/api/recommendations/config', requireAuth, requireRole(['ADMIN']), requireCsrf, (req: Request, res: Response) => {
+  const user: AuthenticatedUser = (req as any).authUser;
   try {
     const {
       providerPreference,
@@ -2631,6 +3213,16 @@ app.post('/api/recommendations/config', (req: Request, res: Response) => {
         dailyCallLimit !== undefined && Number(dailyCallLimit) >= 1
           ? Number(dailyCallLimit)
           : undefined,
+    }, user.username);
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'AI_CONFIG_UPDATED',
+      targetType: 'settings',
+      targetId: 'ai_advisor_config',
+      ipAddress: req.ip || req.socket.remoteAddress || null,
+      details: { providerPreference: status.providerPreference, model: status.geminiModel },
     });
     res.json(status);
   } catch (err: any) {
@@ -2638,14 +3230,17 @@ app.post('/api/recommendations/config', (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/recommendations', async (req: Request, res: Response) => {
+app.get('/api/recommendations', requireAuth, refreshRateLimiter, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const requestedDate =
       typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
         ? req.query.date
         : undefined;
-    const forceRefresh = req.query.refresh === 'true';
+    const canForceRefresh = user.role === 'ADMIN' || user.role === 'EXECUTIVE';
+    const forceRefresh = canForceRefresh && req.query.refresh === 'true';
     const overrideProvider =
+      canForceRefresh &&
       typeof req.query.provider === 'string' &&
       ['gemini', 'deterministic'].includes(req.query.provider)
         ? (req.query.provider as AiProviderChoice)
@@ -2661,65 +3256,72 @@ app.get('/api/recommendations', async (req: Request, res: Response) => {
       forceRefresh,
       overrideProvider,
     });
-    res.json(report);
+    const scopedTelemetry = scopeTelemetryForUser(telemetry, user);
+    res.json(scopeRecommendationsForUser(report, user, scopedTelemetry));
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/exceptions', async (_req: Request, res: Response) => {
+app.get('/api/exceptions', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const telemetry = await getTelemetryData();
     if (!telemetry) {
       res.status(503).json({ error: 'Telemetry unavailable' });
       return;
     }
+    const scoped = scopeTelemetryForUser(telemetry, user);
     res.json({
-      exceptions: telemetry.exceptions,
-      stockouts: telemetry.stockout_risk_stations,
-      zero_sales: telemetry.zero_sale_stations,
+      exceptions: getExceptionsView(scoped.all_stations),
+      stockouts: scoped.stockout_risk_stations,
+      zero_sales: scoped.zero_sale_stations,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/data-status', async (_req: Request, res: Response) => {
+app.get('/api/data-status', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const telemetry = await getTelemetryData();
     if (!telemetry) {
       res.status(503).json({ error: 'Telemetry unavailable' });
       return;
     }
-    res.json(telemetry.data_status);
+    const scoped = scopeTelemetryForUser(telemetry, user);
+    res.json(getDataStatusView(scoped.all_stations));
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/simulate', async (req: Request, res: Response) => {
+app.post('/api/simulate', requireAuth, requireCsrf, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const telemetry = await getTelemetryData();
     if (!telemetry) {
       res.status(503).json({ error: 'Telemetry unavailable' });
       return;
     }
+    const scoped = scopeTelemetryForUser(telemetry, user);
     const inputs = {
       free_sale_reduction_pct: Number(req.body.free_sale_reduction_pct) || 0,
       reopened_zero_sale_stations: Number(req.body.reopened_zero_sale_stations) || 0,
       collection_efficiency_gain_pct: Number(req.body.collection_efficiency_gain_pct) || 0,
       market_demand_growth_pct: Number(req.body.market_demand_growth_pct) || 0,
     };
-    const output = simulateWhatIf(telemetry.all_stations, inputs);
+    const output = simulateWhatIf(scoped.all_stations, inputs);
     res.json(output);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/upload', async (req: Request, res: Response) => {
+app.post('/api/upload', requireAuth, requireRole(['ADMIN']), requireCsrf, async (_req: Request, res: Response) => {
   res.status(409).json({
-    error: 'Spreadsheet uploads do not write to PostgreSQL and are disabled. Use `npm run load-sales` to validate and load workbook data into sale_tracker.',
+    error: 'Direct CSV/multipart uploads are disabled. Use the Daily Sales Upload modal (/api/sales/ingest) or `npm run load-sales`.',
   });
 });
 
@@ -2752,12 +3354,27 @@ function filterStationsFromQuery(stations: StationRecord[], reqQuery: Request['q
   });
 }
 
-app.get('/api/station/:erpCode/history', async (req: Request, res: Response) => {
+app.get('/api/station/:erpCode/history', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const erpCode = String(req.params.erpCode || '').trim();
     if (!erpCode) {
       res.status(400).json({ error: 'Station ERP code is required.' });
       return;
+    }
+    if (user.role !== 'ADMIN' && user.role !== 'EXECUTIVE') {
+      const telemetry = await getTelemetryData(false).catch(() => null);
+      const station = telemetry?.all_stations?.find(
+        (s: StationRecord) => s.erp_code.trim().toUpperCase() === erpCode.toUpperCase(),
+      );
+      if (station && !canUserAccessStation(user, station)) {
+        res.status(403).json({ error: `Access denied for station ${erpCode}.` });
+        return;
+      }
+      if (!station && (user.role === 'TM' || user.role === 'STATE_HEAD')) {
+        res.status(403).json({ error: `Station ${erpCode} is outside your assigned scope.` });
+        return;
+      }
     }
     const rows = await query<{
       sale_date: string;
@@ -2841,49 +3458,80 @@ app.get('/api/station/:erpCode/history', async (req: Request, res: Response) => 
 
     let latestAction: StationActionRecord | null = null;
     try {
-      const actionStore = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>(
-        'station_action_tracker',
-        {},
+      const dbActionRows = await query<{
+        status: StationActionRecord['status'];
+        note: string;
+        version: number;
+        updated_by: string | null;
+        updated_at: string;
+      }>(
+        `SELECT status, note, version, updated_by, updated_at
+         FROM public.station_actions
+         WHERE UPPER(TRIM(erp_code)) = UPPER(TRIM($1))
+         ORDER BY sale_date DESC
+         LIMIT 1`,
+        [erpCode],
       );
-      const upperCode = erpCode.toUpperCase();
-      const sortedActionDates = Object.keys(actionStore || {}).sort().reverse();
-      const preferredDate =
-        cachedTelemetry?.date && actionStore?.[cachedTelemetry.date]
-          ? cachedTelemetry.date
-          : sortedActionDates[0];
-      if (preferredDate && actionStore?.[preferredDate]) {
-        const direct =
-          actionStore[preferredDate][erpCode] ??
-          Object.entries(actionStore[preferredDate]).find(
-            ([k]) => k.trim().toUpperCase() === upperCode,
-          )?.[1];
-        if (direct) latestAction = direct;
-      }
-      if (!latestAction) {
-        for (const d of sortedActionDates) {
-          const found = Object.entries(actionStore[d] || {}).find(
-            ([k]) => k.trim().toUpperCase() === upperCode,
-          )?.[1];
-          if (found) {
-            latestAction = found;
-            break;
-          }
-        }
+      if (dbActionRows.length > 0) {
+        latestAction = {
+          status: dbActionRows[0].status,
+          note: dbActionRows[0].note || '',
+          version: Number(dbActionRows[0].version || 1),
+          updatedBy: dbActionRows[0].updated_by || undefined,
+          updatedAt: dbActionRows[0].updated_at,
+        };
       }
     } catch {
       latestAction = null;
     }
+    if (!latestAction) {
+      try {
+        const actionStore = await loadAppSetting<Record<string, Record<string, StationActionRecord>>>(
+          'station_action_tracker',
+          {},
+        );
+        const upperCode = erpCode.toUpperCase();
+        const sortedActionDates = Object.keys(actionStore || {}).sort().reverse();
+        const latestKey = getLatestCachedDate();
+        const preferredDate =
+          latestKey && actionStore?.[latestKey]
+            ? latestKey
+            : sortedActionDates[0];
+        if (preferredDate && actionStore?.[preferredDate]) {
+          const direct =
+            actionStore[preferredDate][erpCode] ??
+            Object.entries(actionStore[preferredDate]).find(
+              ([k]) => k.trim().toUpperCase() === upperCode,
+            )?.[1];
+          if (direct) latestAction = direct;
+        }
+        if (!latestAction) {
+          for (const d of sortedActionDates) {
+            const found = Object.entries(actionStore[d] || {}).find(
+              ([k]) => k.trim().toUpperCase() === upperCode,
+            )?.[1];
+            if (found) {
+              latestAction = found;
+              break;
+            }
+          }
+        }
+      } catch {
+        latestAction = null;
+      }
+    }
 
+    const redactMoney = user.role === 'LOGISTICS';
     res.json({
       erp_code: erpCode,
       history: rows.map((r) => ({
         date: r.sale_date.slice(0, 10),
         sale_qty: Number(r.sale_qty) || 0,
-        collection: Number(r.net_total_collection || r.collection) || 0,
-        nominal_rsp: Number(r.new_rate || r.erp_rate) || 0,
-        effective_rsp: Number(r.effective_rsp) || 0,
+        collection: redactMoney ? 0 : (Number(r.net_total_collection || r.collection) || 0),
+        nominal_rsp: redactMoney ? 0 : (Number(r.new_rate || r.erp_rate) || 0),
+        effective_rsp: redactMoney ? 0 : (Number(r.effective_rsp) || 0),
         closing_dip: Number(r.closing_dip_in_ltr) || 0,
-        paytm: Number(r.paytm) || 0,
+        paytm: redactMoney ? 0 : (Number(r.paytm) || 0),
         free_sale_litres: Number(r.free_sale_litres) || 0,
         remark: r.remark || '',
       })),
@@ -2895,17 +3543,18 @@ app.get('/api/station/:erpCode/history', async (req: Request, res: Response) => 
   }
 });
 
-app.get('/api/export/csv', async (req: Request, res: Response) => {
+app.get('/api/export/csv', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
       ? req.query.date
       : undefined;
-    const telemetry = await getTelemetryData(false, requestedDate);
-    if (!telemetry) {
+    const rawTelemetry = await getTelemetryData(false, requestedDate);
+    if (!rawTelemetry) {
       res.status(503).send('No data available');
       return;
     }
-
+    const telemetry = scopeTelemetryForUser(rawTelemetry, user);
     const filteredStations = filterStationsFromQuery(telemetry.all_stations, req.query);
 
     const headers = [
@@ -2934,7 +3583,7 @@ app.get('/api/export/csv', async (req: Request, res: Response) => {
       s.three_month_change_pct ?? 0,
       s.net_total_collection || s.collection,
       s.paytm || 0,
-      s.net_cash_collection || Math.max(0, (s.net_total_collection || s.collection) - (s.paytm || 0)),
+      s.net_cash_collection || (user.role === 'LOGISTICS' ? 0 : Math.max(0, (s.net_total_collection || s.collection) - (s.paytm || 0))),
       s.digital_pct ?? 0,
       s.cash_pct ?? 0,
       s.new_rate || s.erp_rate,
@@ -2955,17 +3604,18 @@ app.get('/api/export/csv', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/export/xlsx', async (req: Request, res: Response) => {
+app.get('/api/export/xlsx', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
       ? req.query.date
       : undefined;
-    const telemetry = await getTelemetryData(false, requestedDate);
-    if (!telemetry) {
+    const rawTelemetry = await getTelemetryData(false, requestedDate);
+    if (!rawTelemetry) {
       res.status(503).send('No data available');
       return;
     }
-
+    const telemetry = scopeTelemetryForUser(rawTelemetry, user);
     const filteredStations = filterStationsFromQuery(telemetry.all_stations, req.query);
     const filteredCodes = new Set(filteredStations.map((s) => s.erp_code));
     const workbookBuffer = await buildStationWorkbook({
@@ -2995,17 +3645,18 @@ app.get('/api/export/xlsx', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/export/pdf', async (req: Request, res: Response) => {
+app.get('/api/export/pdf', requireAuth, async (req: Request, res: Response) => {
   try {
+    const user: AuthenticatedUser = (req as any).authUser;
     const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
       ? req.query.date
       : undefined;
-    const telemetry = await getTelemetryData(false, requestedDate);
-    if (!telemetry) {
+    const rawTelemetry = await getTelemetryData(false, requestedDate);
+    if (!rawTelemetry) {
       res.status(503).send('No data available');
       return;
     }
-
+    const telemetry = scopeTelemetryForUser(rawTelemetry, user);
     const filteredStations = filterStationsFromQuery(telemetry.all_stations, req.query);
     const pdfBuffer = buildExecutivePdfBuffer({
       date: telemetry.date,
@@ -3048,7 +3699,7 @@ async function startServer() {
     app.get('*', async (req, res, next) => {
       if (req.url.startsWith('/api/')) return next();
       try {
-        const template = fs.readFileSync(path.resolve(__dirname, '..', 'index.html'), 'utf-8');
+        const template = fs.readFileSync(path.join(PROJECT_ROOT, 'index.html'), 'utf-8');
         const html = await vite.transformIndexHtml(req.originalUrl, template);
         res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
       } catch (err) {
@@ -3058,7 +3709,7 @@ async function startServer() {
     });
   } else {
     // Correctly resolve dist folder relative to the project root
-    const distPath = path.resolve(__dirname, '..', 'dist');
+    const distPath = path.join(PROJECT_ROOT, 'dist');
     console.log(`[SERVER] Production mode: Serving static files from ${distPath}`);
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
@@ -3084,18 +3735,36 @@ async function startServer() {
       res.status(404).send('Not Found');
     }
   });
+  app.use(errorHandlerMiddleware);
+
+  const activeCronTasks: Array<{ stop: () => void }> = [];
+  const activeIntervals: ReturnType<typeof setInterval>[] = [];
+  const watchedPaths: string[] = [];
 
   server.listen(PORT, () => {
+    logInfo('server_started', {
+      appName: APP_NAME,
+      baseUrl: APP_BASE_URL,
+      port: PORT,
+      nodeEnv: process.env.NODE_ENV || 'development',
+      cronEnabled: CRON_ENABLED,
+      cloudApiConfigured: isMetaCloudApiConfigured(),
+    });
     console.log(`[${APP_NAME}] Dashboard active at ${APP_BASE_URL}`);
 
+    void scrubLegacyPlaintextDiskSecrets().catch(() => undefined);
+    void ensureBootstrapAdminUser().catch((err) => {
+      logError('bootstrap_admin_failed', { error: err instanceof Error ? err.message : String(err) });
+    });
+
     const readEmailDispatchedSlots = (): string[] => {
-      const disk = readDiskSettings();
-      return Array.isArray(disk.email_dispatched_slots) ? disk.email_dispatched_slots.map(String) : [];
+      const saved = getSettingSync<string[]>('email_dispatched_slots', []);
+      return Array.isArray(saved) ? saved.map(String) : [];
     };
     const recordEmailDispatchedSlot = (slotId: string) => {
       const existing = readEmailDispatchedSlots();
       if (!existing.includes(slotId)) existing.push(slotId);
-      writeDiskSetting('email_dispatched_slots', existing.slice(-30));
+      setSettingFireAndForget('email_dispatched_slots', existing.slice(-30), 'email-cron');
     };
 
     const emailCronExpressions = EMAIL_CRON_EXPRESSION
@@ -3103,10 +3772,24 @@ async function startServer() {
       .map((expr) => expr.trim())
       .filter((expr) => expr && cron.validate(expr));
 
+    const acquireEmailAdvisoryLock = async (): Promise<boolean> => {
+      try {
+        const rows = await query<{ locked: boolean }>('SELECT pg_try_advisory_lock(78451201) AS locked');
+        return rows.length === 0 || Boolean(rows[0]?.locked);
+      } catch {
+        return true;
+      }
+    };
+    const releaseEmailAdvisoryLock = async (): Promise<void> => {
+      await query('SELECT pg_advisory_unlock(78451201)').catch(() => undefined);
+    };
+
     const executeScheduledEmailBriefing = async (triggerLabel: string, slotIdToMark?: string) => {
       if (!isEmailConfigured() || emailSendInProgress) {
         return;
       }
+      const lockOk = await acquireEmailAdvisoryLock();
+      if (!lockOk) return;
       emailSendInProgress = true;
       console.log(`[EMAIL CRON] Executing automated ${triggerLabel} executive briefing email...`);
       try {
@@ -3130,82 +3813,94 @@ async function startServer() {
         console.error(`[EMAIL CRON] Failed to send ${triggerLabel} email: ${err.message}`);
       } finally {
         emailSendInProgress = false;
+        await releaseEmailAdvisoryLock();
       }
     };
 
-    for (const expr of emailCronExpressions) {
-      cron.schedule(
-        expr,
-        async () => {
-          const timeLabel = new Date().toLocaleTimeString('en-IN', {
-            hour: 'numeric',
-            minute: '2-digit',
-            timeZone: APP_TIMEZONE,
-          });
-          const { dateStr } = getCurrentIstDateAndMinutes();
-          const slotMatch = parseCronDailySlots([expr])[0];
-          const slotId = slotMatch ? `${dateStr}@${slotMatch.key}` : undefined;
-          await executeScheduledEmailBriefing(timeLabel, slotId);
-        },
-        { timezone: APP_TIMEZONE },
+    if (CRON_ENABLED) {
+      for (const expr of emailCronExpressions) {
+        activeCronTasks.push(
+          cron.schedule(
+            expr,
+            async () => {
+              const timeLabel = new Date().toLocaleTimeString('en-IN', {
+                hour: 'numeric',
+                minute: '2-digit',
+                timeZone: APP_TIMEZONE,
+              });
+              const { dateStr } = getCurrentIstDateAndMinutes();
+              const slotMatch = parseCronDailySlots([expr])[0];
+              const slotId = slotMatch ? `${dateStr}@${slotMatch.key}` : undefined;
+              await executeScheduledEmailBriefing(timeLabel, slotId);
+            },
+            { timezone: APP_TIMEZONE },
+          ),
+        );
+      }
+
+      const emailDailySlots = parseCronDailySlots(emailCronExpressions);
+      if (emailDailySlots.length > 0) {
+        const t = setInterval(() => {
+          if (!isEmailConfigured() || emailSendInProgress) return;
+          const { dateStr, minutesOfDay } = getCurrentIstDateAndMinutes();
+          const dispatched = new Set(readEmailDispatchedSlots());
+          for (const slot of emailDailySlots) {
+            const slotId = `${dateStr}@${slot.key}`;
+            const elapsed = minutesOfDay - slot.minutesOfDay;
+            if (elapsed >= 2 && elapsed <= 180 && !dispatched.has(slotId)) {
+              void executeScheduledEmailBriefing(`catch-up (${slot.key} IST)`, slotId);
+              break;
+            }
+          }
+        }, 90_000);
+        t.unref?.();
+        activeIntervals.push(t);
+      }
+
+      if (isEmailConfigured()) {
+        console.log(`[EMAIL CRON] Scheduled automated executive email briefings: ${EMAIL_SCHEDULE_LABEL} (${APP_TIMEZONE}).`);
+      } else {
+        console.info(`[EMAIL CRON] Automated email schedule (${EMAIL_SCHEDULE_LABEL}) is on standby until configured via Morning Briefing UI or .env.`);
+      }
+
+      // Automated Monday 09:00 AM IST Weekly Executive Board Digest (Email + WhatsApp)
+      activeCronTasks.push(
+        cron.schedule(
+          '0 9 * * 1',
+          async () => {
+            const lockOk = await acquireEmailAdvisoryLock();
+            if (!lockOk) return;
+            console.log('[WEEKLY DIGEST CRON] Running Monday 09:00 AM IST Weekly Executive Board Digest...');
+            try {
+              const telemetry = await getTelemetryData(true);
+              if (!telemetry) return;
+              const summary = telemetry.weekly_digest || computeWeeklyExecutiveDigest(telemetry);
+              if (isEmailConfigured()) {
+                const wbBuf = await buildWeeklyBoardWorkbookBuffer(telemetry);
+                const pdfBuf = buildExecutivePdfBuffer({
+                  date: telemetry.date,
+                  stations: telemetry.all_stations,
+                  statesSummary: telemetry.states_summary,
+                  tmSummary: telemetry.tm_summary,
+                  telemetry,
+                });
+                await sendWeeklyExecutiveDigest(telemetry, summary, wbBuf, pdfBuf);
+                console.log('[WEEKLY DIGEST CRON] Sent Weekly Executive Board Digest email.');
+              }
+              if (getWhatsAppStatus().connected && !isWorkerClientMode()) {
+                await sendWhatsAppMessage('briefing', buildWeeklyWhatsAppDigest(summary));
+                console.log('[WEEKLY DIGEST CRON] Sent Weekly Executive Board Digest WhatsApp.');
+              }
+            } catch (err: any) {
+              console.error(`[WEEKLY DIGEST CRON] Error: ${err.message}`);
+            } finally {
+              await releaseEmailAdvisoryLock();
+            }
+          },
+          { timezone: APP_TIMEZONE },
+        ),
       );
     }
-
-    // Missed-schedule catch-up check for Email briefings (2 to 180 mins window)
-    const emailDailySlots = parseCronDailySlots(emailCronExpressions);
-    if (emailDailySlots.length > 0) {
-      setInterval(() => {
-        if (!isEmailConfigured() || emailSendInProgress) return;
-        const { dateStr, minutesOfDay } = getCurrentIstDateAndMinutes();
-        const dispatched = new Set(readEmailDispatchedSlots());
-        for (const slot of emailDailySlots) {
-          const slotId = `${dateStr}@${slot.key}`;
-          const elapsed = minutesOfDay - slot.minutesOfDay;
-          if (elapsed >= 2 && elapsed <= 180 && !dispatched.has(slotId)) {
-            void executeScheduledEmailBriefing(`catch-up (${slot.key} IST)`, slotId);
-            break;
-          }
-        }
-      }, 90_000).unref?.();
-    }
-
-    if (isEmailConfigured()) {
-      console.log(`[EMAIL CRON] Scheduled automated executive email briefings: ${EMAIL_SCHEDULE_LABEL} (${APP_TIMEZONE}).`);
-    } else {
-      console.info(`[EMAIL CRON] Automated email schedule (${EMAIL_SCHEDULE_LABEL}) is on standby until configured via Morning Briefing UI or .env.`);
-    }
-
-    // Automated Monday 09:00 AM IST Weekly Executive Board Digest (Email + WhatsApp)
-    cron.schedule(
-      '0 9 * * 1',
-      async () => {
-        console.log('[WEEKLY DIGEST CRON] Running Monday 09:00 AM IST Weekly Executive Board Digest...');
-        try {
-          const telemetry = await getTelemetryData(true);
-          if (!telemetry) return;
-          const summary = telemetry.weekly_digest || computeWeeklyExecutiveDigest(telemetry);
-          if (isEmailConfigured()) {
-            const wbBuf = await buildWeeklyBoardWorkbookBuffer(telemetry);
-            const pdfBuf = buildExecutivePdfBuffer({
-              date: telemetry.date,
-              stations: telemetry.all_stations,
-              statesSummary: telemetry.states_summary,
-              tmSummary: telemetry.tm_summary,
-              telemetry,
-            });
-            await sendWeeklyExecutiveDigest(telemetry, summary, wbBuf, pdfBuf);
-            console.log('[WEEKLY DIGEST CRON] Sent Weekly Executive Board Digest email.');
-          }
-          if (getWhatsAppStatus().connected) {
-            await sendWhatsAppMessage('briefing', buildWeeklyWhatsAppDigest(summary));
-            console.log('[WEEKLY DIGEST CRON] Sent Weekly Executive Board Digest WhatsApp.');
-          }
-        } catch (err: any) {
-          console.error(`[WEEKLY DIGEST CRON] Error: ${err.message}`);
-        }
-      },
-      { timezone: APP_TIMEZONE },
-    );
 
     const refreshLearningData = () => {
       void getTelemetryData(true).catch((error) => {
@@ -3214,93 +3909,134 @@ async function startServer() {
       });
     };
     refreshLearningData();
-    setInterval(refreshLearningData, LEARNING_REFRESH_INTERVAL_MS);
+    const learningTimer = setInterval(refreshLearningData, LEARNING_REFRESH_INTERVAL_MS);
+    learningTimer.unref?.();
+    activeIntervals.push(learningTimer);
 
-    // Watch Manual Work/sale.xlsx for automatic ETL ingestion & cache invalidation
-    const watchedExcelPath = path.resolve(__dirname, '..', 'Manual Work', 'sale.xlsx');
-    let lastProcessedMtime = fs.existsSync(watchedExcelPath) ? fs.statSync(watchedExcelPath).mtimeMs : 0;
-    let autoLoadInProgress = false;
-    fs.watchFile(watchedExcelPath, { interval: 5000 }, async (curr, prev) => {
-      if (autoLoadInProgress || curr.mtimeMs === 0 || curr.mtimeMs <= prev.mtimeMs || curr.mtimeMs === lastProcessedMtime) {
-        return;
-      }
-      lastProcessedMtime = curr.mtimeMs;
-      if (!isLoaderConfigured()) {
-        console.info('[AUTO-INGEST] Detected change in Manual Work/sale.xlsx, but BOT_LOADER_PASSWORD is not configured.');
-        return;
-      }
-      autoLoadInProgress = true;
-      try {
-        console.log('[AUTO-INGEST] Detected updated Manual Work/sale.xlsx; starting automatic validation and load...');
-        const { processSaleFile } = await import('../Manual Work/load_sales.js');
-        const loaded = await processSaleFile(watchedExcelPath, false);
-        if (loaded) {
-          cachedTelemetry = null;
-          lastLoadedTime = 0;
-          await getTelemetryData(true);
-          console.log('[AUTO-INGEST] Telemetry cache refreshed with newly ingested sales workbook.');
+    if (process.env.E2E_IPC_BRIDGE !== '1') {
+      // Watch Manual Work/sale.xlsx for automatic ETL ingestion & cache invalidation
+      const watchedExcelPath = path.join(PROJECT_ROOT, 'Manual Work', 'sale.xlsx');
+      watchedPaths.push(watchedExcelPath);
+      let lastProcessedMtime = fs.existsSync(watchedExcelPath) ? fs.statSync(watchedExcelPath).mtimeMs : 0;
+      let autoLoadInProgress = false;
+      fs.watchFile(watchedExcelPath, { interval: 5000 }, async (curr, prev) => {
+        if (autoLoadInProgress || curr.mtimeMs === 0 || curr.mtimeMs <= prev.mtimeMs || curr.mtimeMs === lastProcessedMtime) {
+          return;
         }
-      } catch (err: any) {
-        console.error(`[AUTO-INGEST] Failed to auto-ingest sale.xlsx: ${err.message}`);
-      } finally {
-        autoLoadInProgress = false;
-      }
-    });
-
-    // Ensure Holiday Calendar.xlsx (2026–2027+) exists on disk and watch for Excel edits
-    void ensureAndLoadHolidayCalendarExcel()
-      .then((summary) => {
-        console.log(
-          `[HOLIDAY CALENDAR] Active from ${summary.sourceFile}: ${summary.totalHolidays} dates covering ${summary.yearsCovered.join(', ')}.`,
-        );
-      })
-      .catch((err: any) => {
-        console.warn(`[HOLIDAY CALENDAR] Fallback active: ${err.message}`);
+        lastProcessedMtime = curr.mtimeMs;
+        if (!isLoaderConfigured()) {
+          console.info('[AUTO-INGEST] Detected change in Manual Work/sale.xlsx, but BOT_LOADER_PASSWORD is not configured.');
+          return;
+        }
+        autoLoadInProgress = true;
+        try {
+          console.log('[AUTO-INGEST] Detected updated Manual Work/sale.xlsx; starting automatic validation and load...');
+          const { processSaleFile } = await import('../Manual Work/load_sales.js');
+          const loaded = await processSaleFile(watchedExcelPath, false);
+          if (loaded) {
+            invalidateAllTelemetryCaches();
+            await getTelemetryData(true);
+            console.log('[AUTO-INGEST] Telemetry cache refreshed with newly ingested sales workbook.');
+          }
+        } catch (err: any) {
+          console.error(`[AUTO-INGEST] Failed to auto-ingest sale.xlsx: ${err.message}`);
+        } finally {
+          autoLoadInProgress = false;
+        }
       });
 
-    let lastHolidayMtime = fs.existsSync(HOLIDAY_EXCEL_PATH) ? fs.statSync(HOLIDAY_EXCEL_PATH).mtimeMs : 0;
-    fs.watchFile(HOLIDAY_EXCEL_PATH, { interval: 5000 }, async (curr, prev) => {
-      if (curr.mtimeMs === 0 || curr.mtimeMs <= prev.mtimeMs || curr.mtimeMs === lastHolidayMtime) {
-        return;
-      }
-      lastHolidayMtime = curr.mtimeMs;
-      try {
-        const summary = await ensureAndLoadHolidayCalendarExcel(HOLIDAY_EXCEL_PATH);
-        clearWalkForwardCache();
-        cachedTelemetry = null;
-        lastLoadedTime = 0;
-        console.log(
-          `[HOLIDAY CALENDAR] Reloaded updated Holiday Calendar.xlsx (${summary.totalHolidays} holidays across ${summary.yearsCovered.join(', ')}).`,
-        );
-        await getTelemetryData(true);
-      } catch (err: any) {
-        console.error(`[HOLIDAY CALENDAR] Failed to reload Holiday Calendar.xlsx: ${err.message}`);
-      }
-    });
-
-    // Watch TM Target Daily.xlsx for monthly updates & automatic target reload
-    const watchedTmTargetPath = path.resolve(__dirname, '..', 'TM Target Daily.xlsx');
-    let lastTargetMtime = fs.existsSync(watchedTmTargetPath) ? fs.statSync(watchedTmTargetPath).mtimeMs : 0;
-    fs.watchFile(watchedTmTargetPath, { interval: 5000 }, async (curr, prev) => {
-      if (curr.mtimeMs === 0 || curr.mtimeMs <= prev.mtimeMs || curr.mtimeMs === lastTargetMtime) {
-        return;
-      }
-      lastTargetMtime = curr.mtimeMs;
-      try {
-        invalidateTmTargetDailyCache();
-        const summary = await loadTmTargetDailyFromFile(watchedTmTargetPath);
-        if (summary) {
+      // Ensure Holiday Calendar.xlsx (2026–2027+) exists on disk and watch for Excel edits
+      void ensureAndLoadHolidayCalendarExcel()
+        .then((summary) => {
           console.log(
-            `[TM TARGET DAILY] Detected monthly update in TM Target Daily.xlsx (${summary.periodLabel}): ${summary.stationCount} station targets across ${summary.tmCount} TMs (Total Daily Target: ${summary.totalNetworkDailyTarget} L/d).`,
+            `[HOLIDAY CALENDAR] Active from ${summary.sourceFile}: ${summary.totalHolidays} dates covering ${summary.yearsCovered.join(', ')}.`,
           );
-          cachedTelemetry = null;
-          lastLoadedTime = 0;
-          await getTelemetryData(true);
+        })
+        .catch((err: any) => {
+          console.warn(`[HOLIDAY CALENDAR] Fallback active: ${err.message}`);
+        });
+
+      watchedPaths.push(HOLIDAY_EXCEL_PATH);
+      let lastHolidayMtime = fs.existsSync(HOLIDAY_EXCEL_PATH) ? fs.statSync(HOLIDAY_EXCEL_PATH).mtimeMs : 0;
+      fs.watchFile(HOLIDAY_EXCEL_PATH, { interval: 5000 }, async (curr, prev) => {
+        if (curr.mtimeMs === 0 || curr.mtimeMs <= prev.mtimeMs || curr.mtimeMs === lastHolidayMtime) {
+          return;
         }
-      } catch (err: any) {
-        console.error(`[TM TARGET DAILY] Failed to reload TM Target Daily.xlsx: ${err.message}`);
-      }
+        lastHolidayMtime = curr.mtimeMs;
+        try {
+          const summary = await ensureAndLoadHolidayCalendarExcel(HOLIDAY_EXCEL_PATH);
+          clearWalkForwardCache();
+          invalidateAllTelemetryCaches();
+          console.log(
+            `[HOLIDAY CALENDAR] Reloaded updated Holiday Calendar.xlsx (${summary.totalHolidays} holidays across ${summary.yearsCovered.join(', ')}).`,
+          );
+          await getTelemetryData(true);
+        } catch (err: any) {
+          console.error(`[HOLIDAY CALENDAR] Failed to reload Holiday Calendar.xlsx: ${err.message}`);
+        }
+      });
+
+      // Watch TM Target Daily.xlsx for monthly updates & automatic target reload
+      const watchedTmTargetPath = path.join(PROJECT_ROOT, 'TM Target Daily.xlsx');
+      watchedPaths.push(watchedTmTargetPath);
+      let lastTargetMtime = fs.existsSync(watchedTmTargetPath) ? fs.statSync(watchedTmTargetPath).mtimeMs : 0;
+      fs.watchFile(watchedTmTargetPath, { interval: 5000 }, async (curr, prev) => {
+        if (curr.mtimeMs === 0 || curr.mtimeMs <= prev.mtimeMs || curr.mtimeMs === lastTargetMtime) {
+          return;
+        }
+        lastTargetMtime = curr.mtimeMs;
+        try {
+          invalidateTmTargetDailyCache();
+          const summary = await loadTmTargetDailyFromFile(watchedTmTargetPath);
+          if (summary) {
+            console.log(
+              `[TM TARGET DAILY] Detected monthly update in TM Target Daily.xlsx (${summary.periodLabel}): ${summary.stationCount} station targets across ${summary.tmCount} TMs (Total Daily Target: ${summary.totalNetworkDailyTarget} L/d).`,
+            );
+            invalidateAllTelemetryCaches();
+            await getTelemetryData(true);
+          }
+        } catch (err: any) {
+          console.error(`[TM TARGET DAILY] Failed to reload TM Target Daily.xlsx: ${err.message}`);
+        }
+      });
+    }
+  });
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logInfo('server_shutdown_initiated', { signal });
+    for (const task of activeCronTasks) {
+      try { task.stop(); } catch { /* ignore */ }
+    }
+    for (const timer of activeIntervals) {
+      clearInterval(timer);
+    }
+    for (const wp of watchedPaths) {
+      try { fs.unwatchFile(wp); } catch { /* ignore */ }
+    }
+    await stopWhatsAppAutomation().catch(() => undefined);
+    await flushPendingSettingsWrites().catch(() => undefined);
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => resolve(), 4000);
+      t.unref?.();
+      server.close(() => {
+        clearTimeout(t);
+        resolve();
+      });
     });
+    await closeDbPools().catch(() => undefined);
+    process.exit(0);
+  };
+
+  process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
+  process.on('uncaughtException', (err) => {
+    logError('uncaught_exception', { error: err?.stack || err?.message });
+  });
+  process.on('unhandledRejection', (reason: any) => {
+    logError('unhandled_rejection', { error: reason?.stack || String(reason) });
   });
 }
 

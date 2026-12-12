@@ -4,14 +4,14 @@ import dotenv from 'dotenv';
 import pg from 'pg';
 import productConfig from '../product-config.json';
 import { readSpreadsheetRows } from '../Analytical Dashboard/src/engine/excel.js';
+import { normalizeStateCode } from '../Analytical Dashboard/src/engine/analyticsViews.js';
+import { resolveProjectRoot } from '../Analytical Dashboard/src/engine/projectRoot.js';
 import { estimateSchemeDiscount } from './schemeDiscount.js';
 
 const { Pool } = pg;
 
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = resolveProjectRoot(import.meta.url);
+const MANUAL_WORK_DIR = path.join(PROJECT_ROOT, 'Manual Work');
 
 function loadEnvFile(filePath: string) {
   if (!fs.existsSync(filePath)) return;
@@ -22,7 +22,7 @@ function loadEnvFile(filePath: string) {
 }
 
 // Single source of truth: project-root .env
-loadEnvFile(path.resolve(__dirname, '..', '.env'));
+loadEnvFile(path.join(PROJECT_ROOT, '.env'));
 
 const DB_HOST = process.env.DB_HOST || productConfig.database.host;
 const DB_PORT = parseInt(process.env.DB_PORT || String(productConfig.database.port), 10);
@@ -263,11 +263,28 @@ export async function processSaleFile(filePath: string, isDryRun = false) {
         )
       `;
 
+      const mappingStateByErp = new Map<string, string>();
+      try {
+        const cmRes = await client.query<{ erp_code: string; state: string }>(
+          'SELECT erp_code, state FROM station_contact_mapping',
+        );
+        for (const m of cmRes.rows) {
+          if (m.erp_code && m.state) {
+            mappingStateByErp.set(String(m.erp_code).trim().toUpperCase(), String(m.state).trim());
+          }
+        }
+      } catch {
+        // Optional lookup
+      }
+
       let totalQty = 0;
       for (const row of validRows) {
+        const mappedFallback = mappingStateByErp.get(row.erp_code.trim().toUpperCase());
+        const normalizedState = normalizeStateCode(row.state, mappedFallback);
+        const cleanState = normalizedState !== 'OTHER' ? normalizedState : row.state;
         try {
           await client.query(insertSql, [
-            row.erp_code, row.alds_name, row.state, row.tm, row.coordinator, row.type, row.tank_cap,
+            row.erp_code, row.alds_name, cleanState, row.tm, row.coordinator, row.type, row.tank_cap,
             row.sale_qty, row.collection, row.new_rate, row.other, row.diff, row.erp_rate, row.ret_test_cal,
             row.free_sale_litres, row.free_sale_rupees, row.scheme, row.paytm, row.net_cash_collection,
             row.closing_dip_in_ltr, row.remark, row.net_total_collection, row.effective_rsp,
@@ -287,13 +304,7 @@ export async function processSaleFile(filePath: string, isDryRun = false) {
       await client.query('COMMIT');
       logMessage(`[LOADED] ${path.basename(filePath)}: ${validRows.length} stations, date ${fileDate}, total volume: ${Math.round(totalQty)} L.`);
 
-      // Notify running dashboard server (if active) to invalidate telemetry cache immediately
-      const baseUrl = process.env.APP_BASE_URL || productConfig.application.baseUrl;
-      void fetch(`${baseUrl}/api/telemetry/invalidate`, {
-        method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
-        signal: AbortSignal.timeout(2000),
-      }).catch(() => {});
+      // Cache invalidates automatically via file watcher/TTL; no static client header bypass used.
 
       client.release();
       await pool.end();
@@ -313,11 +324,11 @@ export async function processSaleFile(filePath: string, isDryRun = false) {
 }
 
 // CLI Execution
-if (process.argv[1] && (process.argv[1].endsWith('load_sales.ts') || process.argv[1].endsWith('load_sales.js') || process.argv[1].includes('load_sales'))) {
+if (process.argv[1] && /^load_sales\.[cm]?[tj]s$/i.test(path.basename(process.argv[1]))) {
   const args = process.argv.slice(2);
   const isDryRun = args.includes('--dry-run');
   const fileArgIdx = args.indexOf('--file');
-  const targetFile = fileArgIdx !== -1 ? args[fileArgIdx + 1] : path.join(__dirname, 'sale.xlsx');
+  const targetFile = fileArgIdx !== -1 ? args[fileArgIdx + 1] : path.join(MANUAL_WORK_DIR, 'sale.xlsx');
 
   processSaleFile(targetFile, isDryRun).then((success) => {
     if (!success) process.exitCode = 1;

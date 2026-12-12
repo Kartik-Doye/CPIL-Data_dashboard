@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-server/
+backups/
 coverage/
 .wwebjs_auth/
 .wwebjs_cache/

@@ -257,16 +257,17 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
     await loadTargetModule('ingestionVerdict');
     const srv = await startServerHarness({ usePgShim: true, nodeEnv: 'production' });
     try {
+      const authHdrs = await srv.adminHeaders();
       const d1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
       });
       const d2Buf = await buildDailySalesWorkbookBuffer('day2');
       const ingest2 = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
       });
       assert.equal(ingest2.status, 200);
@@ -275,7 +276,7 @@ describe('Tier 3 E2E: Pairwise Cross-Feature Integration (15 scenarios)', () => 
 
       const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        headers: authHdrs,
         body: { saleDate: '2026-12-02', verdict },
       });
       assert.equal(dispatchRes.status, 200);

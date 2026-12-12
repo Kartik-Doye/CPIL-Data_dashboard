@@ -3,6 +3,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import {
   getRepoRoot,
   restoreRuntimeArtifacts,
@@ -31,11 +32,21 @@ export interface ServerResponsePayload {
   json: <T = any>() => T;
 }
 
+export interface ServerLoginResult {
+  status: number;
+  cookie: string;
+  csrfToken: string;
+  user: any;
+  headers: Record<string, string>;
+}
+
 export interface ServerHarnessHandle {
   port: number;
   baseUrl: string;
   pid: number | undefined;
   request: (urlPath: string, opts?: ServerRequestOptions) => Promise<ServerResponsePayload>;
+  login: (username?: string, password?: string, remoteAddress?: string) => Promise<ServerLoginResult>;
+  adminHeaders: (extra?: Record<string, string>) => Promise<Record<string, string>>;
   dbQuery: <T = Record<string, any>>(sql: string, params?: any[], role?: PgRole) => Promise<PgQueryResult<T>>;
   dbReset: () => Promise<void>;
   getCapturedTransports: () => Promise<{
@@ -99,6 +110,9 @@ export async function startServerHarness(
   const whatsappApiToken = options.whatsappApiToken ?? 'e2e-mock-wa-token';
   const enableMockWa = Boolean(mockTransports && whatsappApiUrl && whatsappApiToken);
 
+  const adminUsername = options.extraEnv?.ADMIN_BOOTSTRAP_USERNAME || 'admin';
+  const adminPassword = options.extraEnv?.ADMIN_BOOTSTRAP_PASSWORD || 'E2eAdmin#2026!Secure';
+
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
     PORT: String(port),
@@ -114,6 +128,10 @@ export async function startServerHarness(
     E2E_USE_PG_SHIM: usePgShim ? '1' : '0',
     E2E_IPC_BRIDGE: '1',
     E2E_MOCK_TRANSPORTS: mockTransports ? '1' : '0',
+    ADMIN_BOOTSTRAP_USERNAME: adminUsername,
+    ADMIN_BOOTSTRAP_PASSWORD: adminPassword,
+    APP_SECRET_KEY: process.env.APP_SECRET_KEY || 'e2e-deterministic-vault-secret-key-32b',
+    CRON_ENABLED: 'false',
     BOT_LOADER_PASSWORD:
       usePgShim && (!process.env.BOT_LOADER_PASSWORD || process.env.BOT_LOADER_PASSWORD === 'CHANGE_ME_LOADER')
         ? 'e2e-loader-secret'
@@ -246,6 +264,7 @@ export async function startServerHarness(
       statusCode: number;
       headers: Record<string, string>;
       body: string;
+      bodyBase64?: string;
     }>({
       type: 'http-dispatch',
       method,
@@ -255,11 +274,26 @@ export async function startServerHarness(
       remoteAddress: opts.remoteAddress ?? '127.0.0.1',
     });
 
+    const respHeaders = resp.headers || {};
+    let decodedText = resp.body || '';
+    if (resp.bodyBase64) {
+      let rawBuf = Buffer.from(resp.bodyBase64, 'base64');
+      const enc = String(respHeaders['content-encoding'] || '').toLowerCase();
+      if (enc === 'br') {
+        rawBuf = zlib.brotliDecompressSync(rawBuf);
+      } else if (enc === 'gzip') {
+        rawBuf = zlib.gunzipSync(rawBuf);
+      } else if (enc === 'deflate') {
+        rawBuf = zlib.inflateSync(rawBuf);
+      }
+      decodedText = rawBuf.toString('utf-8');
+    }
+
     return {
       status: resp.statusCode,
-      headers: resp.headers || {},
-      text: resp.body || '',
-      json: <T = any>() => JSON.parse(resp.body || 'null') as T,
+      headers: respHeaders,
+      text: decodedText,
+      json: <T = any>() => JSON.parse(decodedText || 'null') as T,
     };
   };
 
@@ -343,11 +377,58 @@ export async function startServerHarness(
     }
   };
 
+  let cachedAdminAuth: { cookie: string; csrfToken: string } | null = null;
+
+  const login = async (
+    username = adminUsername,
+    password = adminPassword,
+    remoteAddress?: string,
+  ): Promise<ServerLoginResult> => {
+    const res = await request('/api/auth/login', {
+      method: 'POST',
+      ...(remoteAddress ? { remoteAddress } : {}),
+      body: { username, password },
+    });
+    const setCookieHeader = res.headers['set-cookie'] || '';
+    const match = setCookieHeader.match(/gogas_session=[^;,\s]+/);
+    const cookie = match ? match[0] : '';
+    let parsed: any = null;
+    try {
+      parsed = res.json();
+    } catch {
+      parsed = null;
+    }
+    return {
+      status: res.status,
+      cookie,
+      csrfToken: parsed?.csrfToken || '',
+      user: parsed?.user || null,
+      headers: res.headers,
+    };
+  };
+
+  const adminHeaders = async (extra: Record<string, string> = {}): Promise<Record<string, string>> => {
+    if (!cachedAdminAuth || !cachedAdminAuth.cookie) {
+      const auth = await login(adminUsername, adminPassword);
+      if (auth.status !== 200 || !auth.cookie || !auth.csrfToken) {
+        throw new Error(`E2E admin login failed (status=${auth.status})`);
+      }
+      cachedAdminAuth = { cookie: auth.cookie, csrfToken: auth.csrfToken };
+    }
+    return {
+      cookie: cachedAdminAuth.cookie,
+      'x-csrf-token': cachedAdminAuth.csrfToken,
+      ...extra,
+    };
+  };
+
   return {
     port,
     baseUrl: `http://127.0.0.1:${port}`,
     pid: child.pid,
     request,
+    login,
+    adminHeaders,
     dbQuery: async <T = Record<string, any>>(sql: string, params: any[] = [], role: PgRole = 'bot_loader') => {
       const resp = await sendIpc<{ ok: boolean; result?: PgQueryResult<T>; error?: string; code?: string }>({
         type: 'db-query',
@@ -363,6 +444,7 @@ export async function startServerHarness(
       return resp.result!;
     },
     dbReset: async () => {
+      cachedAdminAuth = null;
       await sendIpc({ type: 'db-reset' });
     },
     getCapturedTransports: async () => {

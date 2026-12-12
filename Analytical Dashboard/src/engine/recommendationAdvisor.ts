@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ExecutiveTelemetry } from '../types.js';
 import { normalizeStateCode, VALID_INDIAN_STATES } from './analyticsViews.js';
 import { parseTankCapacityLitres } from './tanker.js';
@@ -18,10 +17,12 @@ import {
   HistoricalRecommendationSummary,
   loadHistoricalRecommendationMetricsFromDb,
 } from './recommendationHistory.js';
+import { query, queryLoader, isLoaderConfigured } from './db.js';
+import { atomicWriteJson } from './asyncFileStore.js';
+import { getSettingSync, setSettingFireAndForget } from './runtimeSettingsStore.js';
+import { resolveProjectRoot } from './projectRoot.js';
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const RUNTIME_SETTINGS_PATH = path.resolve(MODULE_DIR, '../../../.runtime_settings.json');
-const RECOMMENDATIONS_CACHE_PATH = path.resolve(MODULE_DIR, '../../../.ai_recommendations_cache.json');
+const RECOMMENDATIONS_CACHE_PATH = path.join(resolveProjectRoot(import.meta.url), '.ai_recommendations_cache.json');
 
 export type AiProviderChoice = 'gemini' | 'deterministic';
 
@@ -111,29 +112,13 @@ interface DiskQuotaRecord {
   geminiCalls: number;
 }
 
-function readRuntimeRoot(): Record<string, any> {
-  try {
-    if (fs.existsSync(RUNTIME_SETTINGS_PATH)) {
-      return JSON.parse(fs.readFileSync(RUNTIME_SETTINGS_PATH, 'utf-8')) || {};
-    }
-  } catch {
-    // ignore corrupt settings
-  }
-  return {};
-}
-
 function readDiskAdvisorConfig(): AiAdvisorRuntimeConfig {
-  const root = readRuntimeRoot();
-  if (root?.ai_advisor_config && typeof root.ai_advisor_config === 'object') {
-    return root.ai_advisor_config as AiAdvisorRuntimeConfig;
-  }
-  return {};
+  return getSettingSync<AiAdvisorRuntimeConfig>('ai_advisor_config', {});
 }
 
 function readDailyQuotaUsage(dailyLimit: number, hasGem: boolean): DailyAiQuotaStatus {
   const today = currentIstDateStr();
-  const root = readRuntimeRoot();
-  const raw: DiskQuotaRecord | undefined = root?.ai_advisor_daily_quota;
+  const raw = getSettingSync<DiskQuotaRecord | undefined>('ai_advisor_daily_quota', undefined);
   const gemUsed = raw && raw.date === today ? Number(raw.geminiCalls) || 0 : 0;
   const gemEx = hasGem && gemUsed >= dailyLimit;
 
@@ -147,25 +132,16 @@ function readDailyQuotaUsage(dailyLimit: number, hasGem: boolean): DailyAiQuotaS
 
 function incrementDailyGeminiUsage(): void {
   const today = currentIstDateStr();
-  const root = readRuntimeRoot();
+  const existing = getSettingSync<DiskQuotaRecord | undefined>('ai_advisor_daily_quota', undefined);
   const raw: DiskQuotaRecord =
-    root?.ai_advisor_daily_quota && root.ai_advisor_daily_quota.date === today
-      ? root.ai_advisor_daily_quota
-      : { date: today, geminiCalls: 0 };
-
-  raw.geminiCalls = (Number(raw.geminiCalls) || 0) + 1;
-  root.ai_advisor_daily_quota = raw;
-  try {
-    fs.writeFileSync(RUNTIME_SETTINGS_PATH, JSON.stringify(root, null, 2), 'utf-8');
-  } catch {
-    // ignore write warning
-  }
+    existing && existing.date === today
+      ? { date: today, geminiCalls: (Number(existing.geminiCalls) || 0) + 1 }
+      : { date: today, geminiCalls: 1 };
+  setSettingFireAndForget('ai_advisor_daily_quota', raw, 'ai-advisor');
 }
 
-export function saveAiAdvisorRuntimeConfig(update: AiAdvisorRuntimeConfig): AiAdvisorConfigStatus {
-  const root = readRuntimeRoot();
-  const existing: AiAdvisorRuntimeConfig =
-    root.ai_advisor_config && typeof root.ai_advisor_config === 'object' ? root.ai_advisor_config : {};
+export function saveAiAdvisorRuntimeConfig(update: AiAdvisorRuntimeConfig, updatedBy = 'admin'): AiAdvisorConfigStatus {
+  const existing = getSettingSync<AiAdvisorRuntimeConfig>('ai_advisor_config', {});
 
   const nextProvider: AiProviderChoice =
     update.providerPreference === 'deterministic'
@@ -188,7 +164,7 @@ export function saveAiAdvisorRuntimeConfig(update: AiAdvisorRuntimeConfig): AiAd
       ? Math.min(500, Math.round(Number(update.dailyCallLimit)))
       : existing.dailyCallLimit ?? 40;
 
-  root.ai_advisor_config = {
+  const nextCfg: AiAdvisorRuntimeConfig = {
     providerPreference: nextProvider,
     geminiApiKey: nextGeminiKey,
     geminiModel: (update.geminiModel ?? existing.geminiModel ?? 'gemini-2.5-flash').trim() || 'gemini-2.5-flash',
@@ -201,7 +177,7 @@ export function saveAiAdvisorRuntimeConfig(update: AiAdvisorRuntimeConfig): AiAd
     dailyCallLimit: nextLimit,
   };
 
-  fs.writeFileSync(RUNTIME_SETTINGS_PATH, JSON.stringify(root, null, 2), 'utf-8');
+  setSettingFireAndForget('ai_advisor_config', nextCfg, updatedBy);
   return getAiAdvisorConfigStatus();
 }
 
@@ -864,12 +840,29 @@ interface DiskCacheStore {
 const memoryReportCache = new Map<string, ExecutiveRecommendationReport>();
 const inFlightGenerations = new Map<string, Promise<ExecutiveRecommendationReport>>();
 
-function readCachedReport(cacheKey: string, currentQuota: DailyAiQuotaStatus): ExecutiveRecommendationReport | null {
+async function readCachedReport(
+  cacheKey: string,
+  currentQuota: DailyAiQuotaStatus,
+): Promise<ExecutiveRecommendationReport | null> {
   const mem = memoryReportCache.get(cacheKey);
   if (mem) return { ...mem, cache_hit: true, quota_status: currentQuota };
   try {
+    const rows = await query<{ report: ExecutiveRecommendationReport }>(
+      'SELECT report FROM public.ai_recommendation_cache WHERE cache_key = $1 LIMIT 1',
+      [cacheKey],
+    );
+    if (rows.length > 0 && rows[0].report) {
+      const hit = { ...rows[0].report, cache_hit: true, quota_status: currentQuota };
+      memoryReportCache.set(cacheKey, hit);
+      return hit;
+    }
+  } catch {
+    // Table may not be installed yet; fall back to disk
+  }
+  try {
     if (fs.existsSync(RECOMMENDATIONS_CACHE_PATH)) {
-      const store = JSON.parse(fs.readFileSync(RECOMMENDATIONS_CACHE_PATH, 'utf-8')) as DiskCacheStore;
+      const raw = await fs.promises.readFile(RECOMMENDATIONS_CACHE_PATH, 'utf-8');
+      const store = JSON.parse(raw) as DiskCacheStore;
       if (store?.entries?.[cacheKey]) {
         const hit = { ...store.entries[cacheKey], cache_hit: true, quota_status: currentQuota };
         memoryReportCache.set(cacheKey, hit);
@@ -884,24 +877,45 @@ function readCachedReport(cacheKey: string, currentQuota: DailyAiQuotaStatus): E
 
 function writeCachedReport(cacheKey: string, report: ExecutiveRecommendationReport): void {
   memoryReportCache.set(cacheKey, report);
-  try {
-    let store: DiskCacheStore = { entries: {} };
-    if (fs.existsSync(RECOMMENDATIONS_CACHE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(RECOMMENDATIONS_CACHE_PATH, 'utf-8'));
-      if (parsed?.entries && typeof parsed.entries === 'object') {
-        store = parsed;
+  void (async () => {
+    let savedToDb = false;
+    if (isLoaderConfigured()) {
+      try {
+        await queryLoader(
+          `INSERT INTO public.ai_recommendation_cache (cache_key, sale_date, report, created_at)
+           VALUES ($1, $2::date, $3::jsonb, NOW())
+           ON CONFLICT (cache_key) DO UPDATE SET
+             sale_date = EXCLUDED.sale_date,
+             report = EXCLUDED.report,
+             created_at = NOW()`,
+          [cacheKey, report.date || null, JSON.stringify(report)],
+        );
+        savedToDb = true;
+      } catch {
+        // Fallback to async disk cache
       }
     }
-    store.entries[cacheKey] = report;
-    const keys = Object.keys(store.entries);
-    while (keys.length > 10) {
-      const oldest = keys.shift();
-      if (oldest) delete store.entries[oldest];
+    if (!savedToDb && process.env.E2E_IPC_BRIDGE !== '1') {
+      try {
+        let store: DiskCacheStore = { entries: {} };
+        if (fs.existsSync(RECOMMENDATIONS_CACHE_PATH)) {
+          const parsed = JSON.parse(await fs.promises.readFile(RECOMMENDATIONS_CACHE_PATH, 'utf-8'));
+          if (parsed?.entries && typeof parsed.entries === 'object') {
+            store = parsed;
+          }
+        }
+        store.entries[cacheKey] = report;
+        const keys = Object.keys(store.entries);
+        while (keys.length > 10) {
+          const oldest = keys.shift();
+          if (oldest) delete store.entries[oldest];
+        }
+        await atomicWriteJson(RECOMMENDATIONS_CACHE_PATH, store);
+      } catch {
+        // ignore disk cache write warning
+      }
     }
-    fs.writeFileSync(RECOMMENDATIONS_CACHE_PATH, JSON.stringify(store, null, 2), 'utf-8');
-  } catch {
-    // ignore disk cache write warning
-  }
+  })();
 }
 
 export async function generateExecutiveRecommendations(
@@ -920,7 +934,7 @@ export async function generateExecutiveRecommendations(
   const cacheKey = `${telemetry.date}:${Math.round(telemetry.total_sale_qty)}:${telemetry.stations_total}:${providerSig}`;
 
   if (!options?.forceRefresh) {
-    const cached = readCachedReport(cacheKey, currentQuota);
+    const cached = await readCachedReport(cacheKey, currentQuota);
     if (cached) return cached;
   }
 

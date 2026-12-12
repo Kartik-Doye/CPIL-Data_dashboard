@@ -1,0 +1,17 @@
+node_modules/
+dist/
+dist-server/
+coverage/
+backups/
+logs/
+.env
+.env.*
+!.env.example
+.wwebjs_auth/
+.wwebjs_cache/
+.runtime_settings.json
+.ai_recommendations_cache.json
+.git/
+*.png
+!Analytical Dashboard/email_signature.png
+run.txt

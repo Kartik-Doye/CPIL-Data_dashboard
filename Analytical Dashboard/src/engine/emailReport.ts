@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import nodemailer from 'nodemailer';
 import ExcelJS from 'exceljs';
-import { fileURLToPath } from 'node:url';
+import { resolveProjectRoot } from './projectRoot.js';
 import type {
   ActionLedgerSummary,
   ExecutiveTelemetry,
@@ -29,6 +29,10 @@ import {
   formatStationFieldNotesSection,
   loadStationFieldNotesForEmail,
 } from './whatsappInbound.js';
+import {
+  getSettingSync,
+  setSettingFireAndForget,
+} from './runtimeSettingsStore.js';
 
 type ExecutiveEmailTelemetry = Omit<
   Pick<
@@ -866,11 +870,6 @@ export function buildExecutiveEmail(
   };
 }
 
-const EMAIL_RUNTIME_SETTINGS_PATH = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '../../../.runtime_settings.json',
-);
-
 export interface RuntimeEmailConfig {
   senderEmail?: string;
   recipientEmails?: string;
@@ -879,36 +878,18 @@ export interface RuntimeEmailConfig {
 }
 
 function readDiskEmailConfig(): RuntimeEmailConfig {
-  try {
-    if (fs.existsSync(EMAIL_RUNTIME_SETTINGS_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(EMAIL_RUNTIME_SETTINGS_PATH, 'utf-8'));
-      if (parsed?.email_config && typeof parsed.email_config === 'object') {
-        return parsed.email_config as RuntimeEmailConfig;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return {};
+  return getSettingSync<RuntimeEmailConfig>('email_config', {});
 }
 
-export function saveRuntimeEmailConfig(cfg: RuntimeEmailConfig): void {
-  let current: Record<string, any> = {};
-  try {
-    if (fs.existsSync(EMAIL_RUNTIME_SETTINGS_PATH)) {
-      current = JSON.parse(fs.readFileSync(EMAIL_RUNTIME_SETTINGS_PATH, 'utf-8')) || {};
-    }
-  } catch {
-    current = {};
-  }
-  const existing = (current.email_config && typeof current.email_config === 'object') ? current.email_config : {};
-  current.email_config = {
+export function saveRuntimeEmailConfig(cfg: RuntimeEmailConfig, updatedBy = 'admin'): void {
+  const existing = getSettingSync<RuntimeEmailConfig>('email_config', {});
+  const nextConfig: RuntimeEmailConfig = {
     senderEmail: cfg.senderEmail !== undefined ? cfg.senderEmail.trim() : existing.senderEmail || '',
     recipientEmails: cfg.recipientEmails !== undefined ? cfg.recipientEmails.trim() : existing.recipientEmails || '',
     ccEmails: cfg.ccEmails !== undefined ? cfg.ccEmails.trim() : existing.ccEmails || '',
     appPassword: cfg.appPassword ? cfg.appPassword.replace(/\s/g, '') : existing.appPassword || '',
   };
-  fs.writeFileSync(EMAIL_RUNTIME_SETTINGS_PATH, JSON.stringify(current, null, 2), 'utf-8');
+  setSettingFireAndForget('email_config', nextConfig, updatedBy);
 }
 
 export function getEmailConfigStatus() {
@@ -1015,11 +996,11 @@ export async function sendExecutiveBriefing(telemetry: ExecutiveTelemetry) {
     ...email,
     attachments: [{
       filename: 'company_logo.jpeg',
-      path: fileURLToPath(new URL('../../company_logo.jpeg', import.meta.url)),
+      path: path.join(resolveProjectRoot(import.meta.url), 'Analytical Dashboard', 'company_logo.jpeg'),
       cid: 'company-logo',
     }, {
       filename: 'email_signature.png',
-      path: fileURLToPath(new URL('../../email_signature.png', import.meta.url)),
+      path: path.join(resolveProjectRoot(import.meta.url), 'Analytical Dashboard', 'email_signature.png'),
       cid: 'kartik-signature',
     }, {
       filename: `GO-Gas-Station-Detail-${telemetry.date}.xlsx`,

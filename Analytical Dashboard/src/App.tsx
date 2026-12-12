@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, useRef, Suspense, lazy } from 'react';
 import { Navbar } from './components/Navbar';
 import { Navigation, ReportTab } from './components/Navigation';
 import { FilterBar, FilterState } from './components/FilterBar';
@@ -16,10 +16,50 @@ import { TMLeaderboard } from './components/TMLeaderboard';
 import { CustomerChurnPredictor } from './components/CustomerChurnPredictor';
 import { AccountabilityBanner } from './components/AccountabilityBanner';
 import { MorningStoriesCarousel } from './components/MorningStoriesCarousel';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LoginScreen } from './components/LoginScreen';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { UserManagementModal } from './components/UserManagementModal';
+import { FrontendAuthUser, onApiUnauthorized, setApiCsrfToken } from './lib/apiClient';
 import { ExecutiveTelemetry, StationRecord, DatabaseDiagnostics } from './types';
 import { getStatePeriodView, getTMPeriodView, getTypePeriodView } from './engine/analyticsViews';
 import { Loader2, Database, RefreshCw, AlertTriangle, Upload } from 'lucide-react';
 import productConfig from '../../product-config.json';
+
+const VALID_REPORT_TABS = new Set<ReportTab>([
+  'master',
+  'ai_advisor',
+  'briefing',
+  'dispatch',
+  'period_compare',
+  'forecast',
+  'whatif',
+  'analysis',
+  'rsp',
+  'free_sale_leakage',
+  'churn_ai',
+  'states',
+  'stations',
+  'team',
+  'types',
+  'heatmap',
+  'targets',
+  'adhoc',
+  'all_reports',
+]);
+
+function readUrlRouteState(): { tab: ReportTab; date: string; station: string } {
+  if (typeof window === 'undefined') return { tab: 'master', date: '', station: '' };
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = params.get('tab') as ReportTab | null;
+  const rawDate = params.get('date') || '';
+  const rawStation = params.get('station') || '';
+  return {
+    tab: rawTab && VALID_REPORT_TABS.has(rawTab) ? rawTab : 'master',
+    date: /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '',
+    station: rawStation.trim().toUpperCase(),
+  };
+}
 
 const AIMLForecast = lazy(() => import('./components/AIMLForecast').then((m) => ({ default: m.AIMLForecast })));
 const AIRecommendationsReport = lazy(() => import('./components/AIRecommendationsReport').then((m) => ({ default: m.AIRecommendationsReport })));
@@ -35,11 +75,21 @@ const SalesUploadModal = lazy(() => import('./components/SalesUploadModal').then
 const Station360Drawer = lazy(() => import('./components/Station360Drawer').then((m) => ({ default: m.Station360Drawer })));
 
 export function App() {
+  const initialRoute = useMemo(() => readUrlRouteState(), []);
+  const pendingStationCodeRef = useRef<string>(initialRoute.station);
+  const isApplyingPopStateRef = useRef(false);
+
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authUser, setAuthUser] = useState<FrontendAuthUser | null>(null);
+  const [dbAuthMigrated, setDbAuthMigrated] = useState(true);
+  const [isUserMgmtOpen, setIsUserMgmtOpen] = useState(false);
+  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+
   const [data, setData] = useState<ExecutiveTelemetry | null>(null);
   const [dbDiagnostics, setDbDiagnostics] = useState<DatabaseDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ReportTab>('master');
+  const [activeTab, setActiveTab] = useState<ReportTab>(initialRoute.tab);
   const [isDbInspectorOpen, setIsDbInspectorOpen] = useState(false);
   const [isWhatsAppOpen, setIsWhatsAppOpen] = useState(false);
   const [isSalesUploadOpen, setIsSalesUploadOpen] = useState(false);
@@ -48,7 +98,57 @@ export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [isCompact, setIsCompact] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [selectedDate, setSelectedDate] = useState<string>('');
+  const [selectedDate, setSelectedDate] = useState<string>(initialRoute.date);
+
+  useEffect(() => {
+    const unsubscribe = onApiUnauthorized(() => {
+      setAuthUser(null);
+      setData(null);
+      setLoading(false);
+    });
+    let active = true;
+    fetch('/api/auth/session')
+      .then((res) => res.json())
+      .then((payload) => {
+        if (!active) return;
+        setDbAuthMigrated(Boolean(payload?.dbAuthMigrated ?? true));
+        if (payload?.authenticated && payload?.user) {
+          setApiCsrfToken(payload.csrfToken || null);
+          setAuthUser(payload.user as FrontendAuthUser);
+        } else {
+          setApiCsrfToken(null);
+          setAuthUser(null);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setApiCsrfToken(null);
+        setAuthUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore logout network error
+    }
+    setApiCsrfToken(null);
+    setAuthUser(null);
+    setData(null);
+    setIsUserMgmtOpen(false);
+    setIsChangePasswordOpen(false);
+    setIsDbInspectorOpen(false);
+    setIsWhatsAppOpen(false);
+    setIsSalesUploadOpen(false);
+  };
 
   // Sync theme with document element
   useEffect(() => {
@@ -71,122 +171,7 @@ export function App() {
   });
 
   /**
-   * Logs comprehensive PostgreSQL connection diagnostics and query audit results to the browser console.
-   * Enables engineers to debug connection strings, live record counts, date boundaries, and data discrepancies.
-   */
-  const logDatabaseDiagnostics = (telemetry: ExecutiveTelemetry) => {
-    const diag = telemetry.db_diagnostics;
-    if (!diag) {
-      console.warn('[DB DIAGNOSTICS] No database diagnostics attached to telemetry response.');
-      return;
-    }
-
-    const isConnected = diag.connected;
-    const discrepancy = diag.discrepancy_analysis;
-    const isExternalConnected = isConnected && diag.engine === 'external';
-    const connBadge = isExternalConnected
-      ? '%c ONLINE (External PostgreSQL) '
-      : '%c OFFLINE ';
-    const badgeStyle = isExternalConnected
-      ? 'background: #059669; color: #ffffff; font-weight: bold; padding: 2px 6px; border-radius: 4px;'
-      : 'background: #dc2626; color: #ffffff; font-weight: bold; padding: 2px 6px; border-radius: 4px;';
-    const titleStyle = 'font-weight: bold; color: #f97316; font-size: 13px;';
-    const sectionHeader = 'color: #6366f1; font-weight: bold; font-size: 11px;';
-
-    console.groupCollapsed(
-      `%c[GO Gas DB Engine]%c Database Status: ${connBadge}%c Source: %c${telemetry.source_file}`,
-      titleStyle,
-      'color: #94a3b8; font-weight: normal;',
-      badgeStyle,
-      'color: #94a3b8;',
-      'font-weight: bold; color: #e2e8f0;'
-    );
-
-    // 1. Connection String & Parameters
-    console.group('%c1. Database Connection Parameters & Credentials%c', sectionHeader, 'color: inherit;');
-    console.info(`Connection String : %c${diag.connection_string}`, 'font-family: monospace; color: #ea580c; font-weight: bold;');
-    console.info(`Target Host       : ${diag.host}:${diag.port}`);
-    console.info(`Target Database   : ${diag.database}`);
-    console.info(`Database User     : ${diag.user}`);
-    console.info(`Connection State  : ${isExternalConnected ? 'Connected to PostgreSQL (sale_tracker)' : 'Disconnected / Refused'}`);
-    console.info(`Active Telemetry  : ${diag.active_source} (${telemetry.source_file})`);
-    if (diag.error || diag.external_connection_error) {
-      console.warn(`Database Notice   : ${diag.error || diag.external_connection_error}`);
-    }
-    console.groupEnd();
-
-    // 2. Query Results & Aggregates from sale_tracker
-    console.group('%c2. Live PostgreSQL Query Audit (Table: sale_tracker)%c', sectionHeader, 'color: inherit;');
-    if (isConnected) {
-      console.info(`Total Rows in DB    : ${(diag.total_rows ?? 0).toLocaleString()} records`);
-      console.info(`Date Range in DB    : ${diag.min_date || 'N/A'} to ${diag.max_date || 'N/A'} (${diag.distinct_days || 0} distinct days)`);
-      console.info(`Distinct Stations   : ${diag.distinct_stations || 0} stations tracked`);
-      console.info(`Total Volume in DB  : ${(diag.total_volume ?? 0).toLocaleString()} Litres`);
-      console.info(`Latest Date in DB   : ${diag.latest_date || 'N/A'}`);
-      console.info(`Latest Date Station : ${diag.latest_date_stations || 0} active stations`);
-      console.info(`Latest Date Volume  : ${(diag.latest_date_sale_qty ?? 0).toLocaleString()} Litres`);
-      console.info(`Latest Date Revenue : ₹${(diag.latest_date_collection ?? 0).toLocaleString()}`);
-
-      if (diag.sample_records && diag.sample_records.length > 0) {
-        console.info('%cTop 5 Station Records (Latest Date Query Sample):', 'color: #3b82f6; font-weight: bold;');
-        console.table(diag.sample_records);
-      }
-    } else {
-      console.warn(
-        `PostgreSQL database is currently OFFLINE at ${diag.host}:${diag.port}.\n` +
-        `Reason: ${diag.error || 'Connection ECONNREFUSED'}.\n` +
-        'No fallback data is served; connect PostgreSQL to restore dashboard data.'
-      );
-    }
-    console.groupEnd();
-
-    // 3. Discrepancy Analysis (UI State vs Live DB)
-    console.group('%c3. Discrepancy Analysis (UI Rendered vs Live DB)%c', sectionHeader, 'color: inherit;');
-    console.info(`Has Discrepancy?    : ${discrepancy?.has_discrepancy ? '⚠️ YES' : '✅ NO (Fully Synchronized)'}`);
-    console.info(`Diagnosis Details   : ${discrepancy?.reason || 'All UI metrics match live PostgreSQL records.'}`);
-    
-    console.table([
-      {
-        'Metric': 'Data Source',
-        'UI Rendered': telemetry.source_file,
-        'PostgreSQL DB': isConnected ? `sale_tracker (${diag.database})` : 'Offline',
-        'Sync Status': telemetry.source_file.includes('PostgreSQL') ? 'DATABASE' : 'UNEXPECTED SOURCE'
-      },
-      {
-        'Metric': 'Active Date',
-        'UI Rendered': telemetry.date,
-        'PostgreSQL DB': diag.latest_date || 'N/A',
-        'Sync Status': telemetry.date === diag.latest_date ? 'MATCHED' : 'DISCREPANCY'
-      },
-      {
-        'Metric': 'Total Stations',
-        'UI Rendered': telemetry.stations_total,
-        'PostgreSQL DB': diag.latest_date_stations ?? 'N/A',
-        'Sync Status': telemetry.stations_total === diag.latest_date_stations ? 'MATCHED' : 'DISCREPANCY'
-      },
-      {
-        'Metric': 'Daily Sales Volume',
-        'UI Rendered': `${telemetry.total_sale_qty.toLocaleString()} L`,
-        'PostgreSQL DB': diag.latest_date_sale_qty ? `${diag.latest_date_sale_qty.toLocaleString()} L` : 'N/A',
-        'Sync Status': telemetry.total_sale_qty === diag.latest_date_sale_qty ? 'MATCHED' : 'DISCREPANCY'
-      }
-    ]);
-
-    if (discrepancy?.has_discrepancy) {
-      console.warn(`[DATA DISCREPANCY DETECTED] ${discrepancy.reason}`);
-    } else {
-      console.info('✅ PostgreSQL database communication and data integrity verified.');
-    }
-    console.groupEnd();
-
-    console.groupEnd();
-  };
-
-  /**
-   * Refactored fetchData function:
-   * - Queries /api/telemetry (with optional forceRefresh to re-run DB audit)
-   * - Validates response content-type
-   * - Triggers deep console logging of connection string, live DB stats, and discrepancy analysis
+   * Fetches /api/telemetry for the signed-in user role and selected operating date.
    */
   const fetchData = async (forceRefresh = false, retryCount = 0, targetDate = selectedDate) => {
     setLoading(true);
@@ -210,13 +195,14 @@ export function App() {
           setDbDiagnostics(json.db_diagnostics);
         }
         setData(json);
-        logDatabaseDiagnostics(json);
 
         if (forceRefresh) {
           if (json.db_diagnostics?.connected && json.db_diagnostics.engine === 'external') {
             showToast('Database connection and query audit re-verified successfully!');
-          } else {
+          } else if (authUser?.role === 'ADMIN') {
             showToast('External PostgreSQL is unavailable. Dashboard data is not being served.');
+          } else {
+            showToast('Telemetry refreshed.');
           }
         }
         return;
@@ -227,9 +213,6 @@ export function App() {
       const isStartupScreen = text.includes('Starting Server...') || text.includes('<!doctype html') || text.includes('<title>');
       
       if (isStartupScreen && retryCount < productConfig.ui.startupMaxRetries) {
-        console.info(
-          `[Server Booting] Waiting for server engine to initialize (attempt ${retryCount + 1}/${productConfig.ui.startupMaxRetries}). Retrying in ${productConfig.ui.retryDelayMs / 1000}s...`
-        );
         shouldRetry = true;
         setTimeout(() => {
           void fetchData(forceRefresh, retryCount + 1, targetDate);
@@ -238,14 +221,16 @@ export function App() {
       }
 
       if (!res.ok) {
-        try {
-          const verifyRes = await fetch(`/api/db-verify${forceRefresh ? '?refresh=true' : ''}`);
-          if (verifyRes.ok) {
-            const verifyJson = await verifyRes.json();
-            setDbDiagnostics(verifyJson);
+        if (authUser?.role === 'ADMIN') {
+          try {
+            const verifyRes = await fetch(`/api/db-verify${forceRefresh ? '?refresh=true' : ''}`);
+            if (verifyRes.ok) {
+              const verifyJson = await verifyRes.json();
+              setDbDiagnostics(verifyJson);
+            }
+          } catch {
+            // Ignore secondary failure
           }
-        } catch {
-          // Ignore secondary failure
         }
         throw new Error(`Server returned HTTP ${res.status}. Please ensure the server is running.`);
       }
@@ -256,24 +241,22 @@ export function App() {
         retryCount < productConfig.ui.networkMaxRetries &&
         (err.name === 'TypeError' || err.message?.includes('fetch'))
       ) {
-        console.info(
-          `[Server Reconnecting] Connection pending (attempt ${retryCount + 1}/${productConfig.ui.networkMaxRetries}). Retrying in ${productConfig.ui.retryDelayMs / 1000}s...`
-        );
         shouldRetry = true;
         setTimeout(() => {
           void fetchData(forceRefresh, retryCount + 1, targetDate);
         }, productConfig.ui.retryDelayMs);
         return;
       }
-      console.warn('[API Telemetry Fetch Notice]:', err.message);
-      try {
-        const verifyRes = await fetch(`/api/db-verify${forceRefresh ? '?refresh=true' : ''}`);
-        if (verifyRes.ok) {
-          const verifyJson = await verifyRes.json();
-          setDbDiagnostics(verifyJson);
+      if (authUser?.role === 'ADMIN') {
+        try {
+          const verifyRes = await fetch(`/api/db-verify${forceRefresh ? '?refresh=true' : ''}`);
+          if (verifyRes.ok) {
+            const verifyJson = await verifyRes.json();
+            setDbDiagnostics(verifyJson);
+          }
+        } catch {
+          // Ignore fallback error
         }
-      } catch {
-        // Ignore fallback error
       }
       setData(null);
       setError(err.message || 'Error connecting to server');
@@ -285,8 +268,80 @@ export function App() {
   };
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    if (!authChecking && authUser && !authUser.mustChangePassword) {
+      void fetchData(false, 0, selectedDate);
+    }
+  }, [authChecking, authUser?.id, authUser?.mustChangePassword]);
+
+  // Resolve deep-linked ?station=... once telemetry stations load
+  useEffect(() => {
+    if (!data?.all_stations || !pendingStationCodeRef.current) return;
+    const code = pendingStationCodeRef.current;
+    pendingStationCodeRef.current = '';
+    const found = data.all_stations.find((s) => s.erp_code.trim().toUpperCase() === code);
+    if (found) {
+      setSelectedStationFor360(found);
+    }
+  }, [data?.all_stations]);
+
+  // Browser back/forward popstate listener for ?tab=&date=&station=
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readUrlRouteState();
+      isApplyingPopStateRef.current = true;
+      setActiveTab(next.tab);
+      setSelectedDate((prevDate) => {
+        if (next.date !== prevDate && authUser && !authUser.mustChangePassword) {
+          void fetchData(false, 0, next.date);
+        }
+        return next.date;
+      });
+      if (next.station) {
+        const found = data?.all_stations?.find((s) => s.erp_code.trim().toUpperCase() === next.station);
+        if (found) {
+          setSelectedStationFor360(found);
+        } else {
+          pendingStationCodeRef.current = next.station;
+        }
+      } else {
+        pendingStationCodeRef.current = '';
+        setSelectedStationFor360(null);
+      }
+      setTimeout(() => {
+        isApplyingPopStateRef.current = false;
+      }, 0);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [authUser, data?.all_stations]);
+
+  // Sync route state to URL query string (?tab=...&date=...&station=...)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !authUser || isApplyingPopStateRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    if (activeTab !== 'master') {
+      params.set('tab', activeTab);
+    } else {
+      params.delete('tab');
+    }
+    if (selectedDate) {
+      params.set('date', selectedDate);
+    } else {
+      params.delete('date');
+    }
+    const stationCode = selectedStationFor360?.erp_code?.trim().toUpperCase();
+    if (stationCode) {
+      params.set('station', stationCode);
+    } else {
+      params.delete('station');
+    }
+    const nextSearch = params.toString();
+    const targetUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (targetUrl !== currentUrl) {
+      window.history.pushState({ tab: activeTab, date: selectedDate, station: stationCode || '' }, '', targetUrl);
+    }
+  }, [activeTab, selectedDate, selectedStationFor360?.erp_code, authUser]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -402,6 +457,41 @@ export function App() {
     window.location.href = `/api/export/pdf${buildExportQueryString()}`;
   };
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center gap-3 text-slate-500">
+        <Loader2 className="w-8 h-8 animate-spin text-orange-500" />
+        <p className="text-sm font-medium">Verifying session...</p>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <LoginScreen
+        dbAuthMigrated={dbAuthMigrated}
+        onLoginSuccess={(loggedInUser, migrated) => {
+          setAuthUser(loggedInUser);
+          setDbAuthMigrated(migrated);
+        }}
+      />
+    );
+  }
+
+  if (authUser.mustChangePassword) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
+        <ChangePasswordModal
+          isOpen={true}
+          forced={true}
+          username={authUser.username}
+          onClose={() => {}}
+          onSuccess={() => setAuthUser({ ...authUser, mustChangePassword: false })}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col antialiased selection:bg-orange-500/30 selection:text-orange-900 dark:selection:text-orange-200 transition-colors duration-200">
       {/* Toast Notification */}
@@ -437,6 +527,10 @@ export function App() {
         onOpenDbInspector={() => setIsDbInspectorOpen(true)}
         onOpenWhatsApp={() => setIsWhatsAppOpen(true)}
         onOpenSalesUpload={() => setIsSalesUploadOpen(true)}
+        authUser={authUser}
+        onOpenUserManagement={() => setIsUserMgmtOpen(true)}
+        onOpenChangePassword={() => setIsChangePasswordOpen(true)}
+        onLogout={() => void handleLogout()}
       />
 
       {/* Navigation Tabs */}
@@ -484,14 +578,16 @@ export function App() {
                 sales so today&apos;s forecasts and 02:15 PM / 06:30 PM briefings reflect yesterday&apos;s actuals.
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setIsSalesUploadOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold shrink-0 cursor-pointer shadow-2xs transition-colors"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              <span>Upload {data.data_freshness.expected_operating_date} Sales (.xlsx)</span>
-            </button>
+            {authUser.role === 'ADMIN' && (
+              <button
+                type="button"
+                onClick={() => setIsSalesUploadOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold shrink-0 cursor-pointer shadow-2xs transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Upload {data.data_freshness.expected_operating_date} Sales (.xlsx)</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -535,13 +631,15 @@ export function App() {
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Retry DB Connection</span>
                 </button>
-                <button
-                  onClick={() => setIsDbInspectorOpen(true)}
-                  className="text-xs font-semibold px-4 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer flex items-center gap-2"
-                >
-                  <Database className="w-3.5 h-3.5" />
-                  <span>Open DB Inspector</span>
-                </button>
+                {authUser.role === 'ADMIN' && (
+                  <button
+                    onClick={() => setIsDbInspectorOpen(true)}
+                    className="text-xs font-semibold px-4 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer flex items-center gap-2"
+                  >
+                    <Database className="w-3.5 h-3.5" />
+                    <span>Open DB Inspector</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -560,14 +658,19 @@ export function App() {
               </div>
             )}
 
-            <Suspense
-              fallback={
-                <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-400">
-                  <Loader2 className="w-6 h-6 animate-spin text-orange-500" />
-                  <p className="text-xs font-medium">Loading report module...</p>
-                </div>
-              }
+            <ErrorBoundary
+              key={activeTab}
+              scopeLabel={activeTab}
+              onResetToOverview={() => setActiveTab('master')}
             >
+              <Suspense
+                fallback={
+                  <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-400">
+                    <Loader2 className="w-6 h-6 animate-spin text-orange-500" />
+                    <p className="text-xs font-medium">Loading report module...</p>
+                  </div>
+                }
+              >
               {activeTab === 'master' && (
                 <div className={isCompact ? 'space-y-4' : 'space-y-6'}>
                   <MorningStoriesCarousel
@@ -719,7 +822,8 @@ export function App() {
                 onSelectTab={setActiveTab}
               />
             )}
-            </Suspense>
+              </Suspense>
+            </ErrorBoundary>
           </>
         )}
       </main>
@@ -759,6 +863,25 @@ export function App() {
           monthlySales={data?.station_monthly_sales}
         />
       </Suspense>
+
+      <ChangePasswordModal
+        isOpen={isChangePasswordOpen}
+        forced={false}
+        username={authUser.username}
+        onClose={() => setIsChangePasswordOpen(false)}
+        onSuccess={() => {
+          showToast('Password updated. Other active sessions were signed out.');
+        }}
+      />
+
+      {authUser.role === 'ADMIN' && (
+        <UserManagementModal
+          isOpen={isUserMgmtOpen}
+          onClose={() => setIsUserMgmtOpen(false)}
+          availableStates={(data?.states_summary || []).map((s) => s.state)}
+          availableTms={(data?.tm_summary || []).map((t) => t.tm)}
+        />
+      )}
     </div>
   );
 }

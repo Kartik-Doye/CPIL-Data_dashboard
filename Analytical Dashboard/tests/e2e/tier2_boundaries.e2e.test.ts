@@ -745,13 +745,14 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
     it('F9-T2-5: /api/station/%20dodo4%20/history normalizes lowercase/whitespace ERP code', async () => {
       await loadTargetModule('whatsappInbound');
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64') },
       });
-      const res = await srv.request('/api/station/%20dodo4%20/history');
+      const res = await srv.request('/api/station/%20dodo4%20/history', { headers: authHdrs });
       assert.equal(res.status, 200);
       assert.equal(res.json().history.length, 1);
     });
@@ -915,16 +916,17 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
     it('F12-T2-2: partial channel failure in /api/alerts/dispatch-now returns structured per-channel status', async () => {
       await loadTargetModule('ingestionVerdict');
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64') },
       });
       await srv.setTransportBehavior({ failEmailWith: 'SMTP Auth Failed (mock)' });
       const res = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        headers: authHdrs,
         body: { saleDate: '2026-12-01' },
       });
       assert.ok(res.status === 200 || res.status === 207);
@@ -950,11 +952,12 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
 
     it('F12-T2-4: invalid .xlsx rejected with HTTP 400 and zero DB writes', async () => {
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       for (const preset of ['duplicate_code', 'multiple_dates', 'negative_qty'] as const) {
         const buf = await buildDailySalesWorkbookBuffer(preset);
         const res = await srv.request('/api/sales/ingest', {
           method: 'POST',
-          headers: { 'x-go-gas-email-request': 'authorized-client' },
+          headers: authHdrs,
           body: { fileName: `${preset}.xlsx`, base64Data: buf.toString('base64') },
         });
         assert.equal(res.status, 400);
@@ -965,24 +968,25 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
 
     it('F12-T2-5: duplicate date without replaceExisting=true returns 400; replaceExisting=true overwrites cleanly', async () => {
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
       const first = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64'), replaceExisting: false },
       });
       assert.equal(first.status, 200);
 
       const dup = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64'), replaceExisting: false },
       });
       assert.equal(dup.status, 400);
 
       const replace = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64'), replaceExisting: true },
       });
       assert.equal(replace.status, 200);
@@ -1073,7 +1077,8 @@ describe('Tier 2 E2E: Boundary, Corner & Negative Tests (F1-F13, 65 tests)', () 
 
     it('F13-T2-3: empty sale_tracker returns HTTP 503 on /api/telemetry without crashing server', async () => {
       const srv = await getSharedServer();
-      const res = await srv.request('/api/telemetry?refresh=true');
+      const authHdrs = await srv.adminHeaders();
+      const res = await srv.request('/api/telemetry?refresh=true', { headers: authHdrs });
       assert.equal(res.status, 503);
     });
 

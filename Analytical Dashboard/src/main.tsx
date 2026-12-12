@@ -1,7 +1,11 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { installApiSecurityFetchPatch } from './lib/apiClient';
 import './index.css';
+
+installApiSecurityFetchPatch();
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -10,6 +14,8 @@ if (!rootElement) {
 
 ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary scopeLabel="GO Gas Executive Suite">
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>
 );

@@ -57,18 +57,19 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
 
     const srv = await startServerHarness({ usePgShim: true, nodeEnv: 'production' });
     try {
+      const authHdrs = await srv.adminHeaders();
       for (const preset of ['day1', 'day2', 'day3'] as const) {
         const buf = await buildDailySalesWorkbookBuffer(preset);
         const res = await srv.request('/api/sales/ingest', {
           method: 'POST',
-          headers: { 'x-go-gas-email-request': 'authorized-client' },
+          headers: authHdrs,
           body: { fileName: `${preset}.xlsx`, base64Data: buf.toString('base64') },
         });
         assert.equal(res.status, 200);
         assert.ok(res.json().verdict.elapsedMs < 5000);
       }
 
-      const telRes = await srv.request('/api/telemetry?refresh=true');
+      const telRes = await srv.request('/api/telemetry?refresh=true', { headers: authHdrs });
       assert.equal(telRes.status, 200);
       const tel = telRes.json();
       assert.equal(tel.date, '2026-12-03');
@@ -154,17 +155,18 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
 
     const srv = await startServerHarness({ usePgShim: true, nodeEnv: 'production' });
     try {
+      const authHdrs = await srv.adminHeaders();
       const d1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
       });
 
       const d2Buf = await buildDailySalesWorkbookBuffer('day2');
       const prevRes = await srv.request('/api/sales/preview', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
       });
       assert.equal(prevRes.status, 200);
@@ -172,7 +174,7 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
       const t0 = Date.now();
       const ingRes = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
       });
       assert.equal(ingRes.status, 200);
@@ -192,7 +194,7 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
 
       const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        headers: authHdrs,
         body: { saleDate: '2026-12-02', verdict },
       });
       assert.equal(dispatchRes.status, 200);
@@ -353,10 +355,11 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
 
     const srv = await startServerHarness({ usePgShim: true, nodeEnv: 'production' });
     try {
+      const authHdrs = await srv.adminHeaders();
       const d1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
       });
 
@@ -364,13 +367,13 @@ describe('Tier 4 E2E: Real-World Application Scenarios (8 scenarios)', () => {
       assert.equal(rootRes.status, 200);
       assert.match(rootRes.text, /<div id="root"/i);
 
-      const telRes = await srv.request('/api/telemetry');
+      const telRes = await srv.request('/api/telemetry', { headers: authHdrs });
       assert.equal(telRes.status, 200);
 
-      const csvRes = await srv.request('/api/export/csv');
+      const csvRes = await srv.request('/api/export/csv', { headers: authHdrs });
       assert.equal(csvRes.status, 200);
 
-      const xlsxRes = await srv.request('/api/export/xlsx');
+      const xlsxRes = await srv.request('/api/export/xlsx', { headers: authHdrs });
       assert.equal(xlsxRes.status, 200);
 
       const navHtml = renderToStaticMarkup(React.createElement(Navigation, { activeTab: 'master', onChangeTab: () => {} }));

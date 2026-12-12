@@ -1,10 +1,9 @@
 import fs, { readFileSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import ExcelJS from 'exceljs';
 import { readSpreadsheetRows } from './excel.js';
+import { setSettingFireAndForget, loadAppSettingWithMeta } from './runtimeSettingsStore.js';
+import { resolveProjectRoot } from './projectRoot.js';
 
 export interface FestivalEntry {
   date: string;
@@ -26,8 +25,7 @@ export interface HolidayCalendarSummary {
   holidays: FestivalEntry[];
 }
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = path.resolve(__dirname, '../../..');
+const PROJECT_ROOT = resolveProjectRoot(import.meta.url);
 const JSON_CALENDAR_PATH = path.join(PROJECT_ROOT, 'festival-calendar.json');
 export const HOLIDAY_EXCEL_PATH = path.join(PROJECT_ROOT, 'Holiday Calendar.xlsx');
 
@@ -268,6 +266,23 @@ export function parseHolidaySpreadsheetRows(rows: Record<string, unknown>[]): Fe
 export async function ensureAndLoadHolidayCalendarExcel(
   excelPath = HOLIDAY_EXCEL_PATH,
 ): Promise<HolidayCalendarSummary> {
+  // Check DB persisted holiday entries first so multi-node/containerized runs stay synced
+  try {
+    const dbMeta = await loadAppSettingWithMeta<{ entries?: FestivalEntry[] }>('holiday_calendar_entries', {}, true);
+    if (Array.isArray(dbMeta.value?.entries) && dbMeta.value.entries.length > 0 && !fs.existsSync(excelPath)) {
+      festivalsByDate.clear();
+      for (const entry of dbMeta.value.entries) {
+        if (entry?.date && isValidDate(entry.date)) {
+          festivalsByDate.set(entry.date, entry);
+        }
+      }
+      activeCalendarSource = 'PostgreSQL settings';
+      lastLoadedIso = new Date().toISOString();
+      return getHolidayCalendarSummary();
+    }
+  } catch {
+    // Fallback to Excel file
+  }
   if (!fs.existsSync(excelPath)) {
     await writeHolidayCalendarWorkbook(excelPath);
   }
@@ -279,30 +294,22 @@ export async function ensureAndLoadHolidayCalendarExcel(
   }
   activeCalendarSource = path.basename(excelPath);
   lastLoadedIso = new Date().toISOString();
+  setSettingFireAndForget('holiday_calendar_entries', { entries: parsed }, 'holiday-loader');
   return getHolidayCalendarSummary();
 }
 
 export async function uploadHolidayCalendarBuffer(buffer: Buffer): Promise<HolidayCalendarSummary> {
-  const tempPath = path.join(os.tmpdir(), `gogas_holidays_${crypto.randomUUID()}.xlsx`);
-  fs.writeFileSync(tempPath, buffer);
-  try {
-    const rows = await readSpreadsheetRows(tempPath);
-    const parsed = parseHolidaySpreadsheetRows(rows);
-    await writeHolidayCalendarWorkbook(HOLIDAY_EXCEL_PATH, parsed);
-    festivalsByDate.clear();
-    for (const entry of parsed) {
-      festivalsByDate.set(entry.date, entry);
-    }
-    activeCalendarSource = path.basename(HOLIDAY_EXCEL_PATH);
-    lastLoadedIso = new Date().toISOString();
-    return getHolidayCalendarSummary();
-  } finally {
-    try {
-      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    } catch {
-      // ignore temp cleanup
-    }
+  const rows = await readSpreadsheetRows(buffer);
+  const parsed = parseHolidaySpreadsheetRows(rows);
+  await writeHolidayCalendarWorkbook(HOLIDAY_EXCEL_PATH, parsed);
+  festivalsByDate.clear();
+  for (const entry of parsed) {
+    festivalsByDate.set(entry.date, entry);
   }
+  activeCalendarSource = path.basename(HOLIDAY_EXCEL_PATH);
+  lastLoadedIso = new Date().toISOString();
+  setSettingFireAndForget('holiday_calendar_entries', { entries: parsed }, 'holiday-upload');
+  return getHolidayCalendarSummary();
 }
 
 export function getHolidayCalendarSummary(): HolidayCalendarSummary {

@@ -1,13 +1,10 @@
 import fs from 'fs';
 import dotenv from 'dotenv';
 import path from 'path';
-import { fileURLToPath } from 'node:url';
+import { resolveProjectRoot } from './projectRoot.js';
 import productConfig from '../../../product-config.json';
 
-const PROJECT_ROOT_ENV_PATH = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '../../../.env',
-);
+const PROJECT_ROOT_ENV_PATH = path.join(resolveProjectRoot(import.meta.url), '.env');
 
 function loadEnvFile(filePath: string) {
   if (!fs.existsSync(filePath)) return;
@@ -73,6 +70,37 @@ export const APP_TIMEZONE = process.env.APP_TIMEZONE || productConfig.applicatio
 export const APP_LOCAL_HOSTNAMES = productConfig.application.localHostnames;
 export const APP_LOCAL_ADDRESS_PREFIXES = productConfig.application.localAddressPrefixes;
 export const APP_TRUSTED_HOST_SUFFIXES = productConfig.application.trustedHostSuffixes;
+
+export const APP_SECRET_KEY = process.env.APP_SECRET_KEY?.trim() || '';
+export const AUTH_SESSION_TTL_HOURS = Math.max(
+  1,
+  parseInt(process.env.AUTH_SESSION_TTL_HOURS || '12', 10) || 12,
+);
+export const ADMIN_BOOTSTRAP_USERNAME = process.env.ADMIN_BOOTSTRAP_USERNAME?.trim() || 'admin';
+export const ADMIN_BOOTSTRAP_PASSWORD = process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim() || '';
+export const TRUST_PROXY = process.env.TRUST_PROXY?.trim() || 'false';
+export const DB_SSL_MODE = (
+  process.env.DB_SSL_MODE?.trim().toLowerCase() ||
+  (['localhost', '127.0.0.1', '::1'].includes(DB_HOST.toLowerCase()) ? 'disable' : 'prefer')
+) as 'disable' | 'prefer' | 'require' | 'verify-full';
+export const DB_SSL_CA_PATH = process.env.DB_SSL_CA_PATH?.trim() || '';
+export const WHATSAPP_MODE = (process.env.WHATSAPP_MODE?.trim().toLowerCase() || 'combined') as
+  | 'combined'
+  | 'worker-client'
+  | 'worker';
+export const WHATSAPP_WORKER_URL = process.env.WHATSAPP_WORKER_URL?.trim() || 'http://127.0.0.1:5051';
+export const WHATSAPP_WORKER_SECRET = process.env.WHATSAPP_WORKER_SECRET?.trim() || '';
+export const CRON_ENABLED = (() => {
+  const raw = process.env.CRON_ENABLED?.trim().toLowerCase();
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  return WHATSAPP_MODE !== 'worker-client';
+})();
+export const WHATSAPP_CLOUD_PHONE_NUMBER_ID = process.env.WHATSAPP_CLOUD_PHONE_NUMBER_ID?.trim() || '';
+export const WHATSAPP_CLOUD_ACCESS_TOKEN = process.env.WHATSAPP_CLOUD_ACCESS_TOKEN?.trim() || '';
+export const WHATSAPP_CLOUD_VERIFY_TOKEN = process.env.WHATSAPP_CLOUD_VERIFY_TOKEN?.trim() || '';
+export const WHATSAPP_CLOUD_APP_SECRET = process.env.WHATSAPP_CLOUD_APP_SECRET?.trim() || '';
+export const WHATSAPP_CLOUD_API_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION?.trim() || 'v21.0';
 
 const whatsappEnabledOverride = process.env.WHATSAPP_ENABLED?.trim();
 export const WHATSAPP_ENABLED = whatsappEnabledOverride

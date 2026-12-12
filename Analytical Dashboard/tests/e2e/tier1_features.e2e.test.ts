@@ -1126,17 +1126,18 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       // Ensure M3 whatsappInbound module exists before asserting M3 API wiring
       await loadTargetModule('whatsappInbound');
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64') },
       });
       await srv.dbQuery(
         `INSERT INTO station_field_notes (note_date, erp_code, station_name, tm, sender_phone, sender_role, command_type, action_status, reason_text)
          VALUES ('2026-12-01', 'DODO4', 'Erode Bypass ALDS', 'Elango R', '919876543210', 'TM', '2', NULL, 'Power outage at forecourt')`,
       );
-      const hist = await srv.request('/api/station/DODO4/history');
+      const hist = await srv.request('/api/station/DODO4/history', { headers: authHdrs });
       assert.equal(hist.status, 200);
       const payload = hist.json();
       assert.ok(Array.isArray(payload.field_notes) && payload.field_notes.length === 1);
@@ -1406,11 +1407,12 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
     it('F12-T1-1: POST /api/sales/ingest returns <5s verdict with insertedRows & totalLitres without waiting for Gemini', async () => {
       await loadTargetModule('ingestionVerdict');
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
       const t0 = Date.now();
       const res = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64') },
       });
       const elapsed = Date.now() - t0;
@@ -1485,17 +1487,18 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       assert.match(openHtml, /Commit to PostgreSQL/i);
 
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const d1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
       });
 
       const d2Buf = await buildDailySalesWorkbookBuffer('day2');
       const previewRes = await srv.request('/api/sales/preview', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
       });
       assert.equal(previewRes.status, 200);
@@ -1503,7 +1506,7 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
 
       const ingestRes = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
       });
       assert.equal(ingestRes.status, 200);
@@ -1520,10 +1523,7 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       // Exact payload dispatched by SalesUploadModal's "Dispatch Alerts Now" CTA
       const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: {
-          'x-go-gas-email-request': 'authorized-client',
-          'x-go-gas-whatsapp-request': 'authorized-client',
-        },
+        headers: authHdrs,
         body: { saleDate: verdict.saleDate, verdict },
       });
       assert.equal(dispatchRes.status, 200);
@@ -1539,15 +1539,16 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
     it('F12-T1-5: POST /api/alerts/dispatch-now triggers both WhatsApp and Gmail dispatch paths', async () => {
       await loadTargetModule('ingestionVerdict');
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64') },
       });
       const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        headers: authHdrs,
         body: { saleDate: '2026-12-01' },
       });
       assert.equal(dispatchRes.status, 200);
@@ -1677,13 +1678,14 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       await loadTargetModule('morningStories');
       await loadTargetModule('tmGamification');
       const srv = await getSharedServer();
+      const authHdrs = await srv.adminHeaders();
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
       await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: { fileName: 'day1.xlsx', base64Data: day1Buf.toString('base64') },
       });
-      const telRes = await srv.request('/api/telemetry?refresh=true');
+      const telRes = await srv.request('/api/telemetry?refresh=true', { headers: authHdrs });
       assert.equal(telRes.status, 200);
       const tel = telRes.json();
       assert.ok(tel.action_ledger, 'action_ledger missing from telemetry');

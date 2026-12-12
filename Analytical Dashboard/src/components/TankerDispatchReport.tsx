@@ -25,6 +25,8 @@ interface StationActionItem {
   status: ActionStatus;
   note: string;
   updatedAt: string;
+  version?: number;
+  updatedBy?: string;
 }
 
 const ACTION_STATUS_OPTIONS: ActionStatus[] = [
@@ -78,26 +80,46 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
 
   const handleSaveStationAction = async (erpCode: string, nextStatus: ActionStatus, nextNote?: string) => {
     const noteToSave = nextNote !== undefined ? nextNote : (noteDrafts[erpCode] ?? stationActions[erpCode]?.note ?? '');
+    const expectedVersion = stationActions[erpCode]?.version;
     setSavingCode(erpCode);
     setStationActions((prev) => ({
       ...prev,
-      [erpCode]: { status: nextStatus, note: noteToSave, updatedAt: new Date().toISOString() },
+      [erpCode]: { ...prev[erpCode], status: nextStatus, note: noteToSave, updatedAt: new Date().toISOString() },
     }));
     try {
       const res = await fetch('/api/station-actions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-whatsapp-request': 'authorized-client',
         },
         body: JSON.stringify({
           date: telemetry.date,
           erp_code: erpCode,
           status: nextStatus,
           note: noteToSave,
+          ...(typeof expectedVersion === 'number' ? { expectedVersion } : {}),
         }),
       });
       const json = await res.json();
+      if (res.status === 409) {
+        setWhatsAppStatus({
+          message: json?.error || 'Concurrent update detected — refreshed latest action.',
+          success: false,
+        });
+        const refreshRes = await fetch(`/api/station-actions?date=${encodeURIComponent(telemetry.date)}`);
+        if (refreshRes.ok) {
+          const payload = await refreshRes.json();
+          if (payload?.actions && typeof payload.actions === 'object') {
+            setStationActions(payload.actions);
+            const notes: Record<string, string> = {};
+            for (const [code, item] of Object.entries(payload.actions as Record<string, StationActionItem>)) {
+              notes[code] = item.note || '';
+            }
+            setNoteDrafts(notes);
+          }
+        }
+        return;
+      }
       if (res.ok && json.entry) {
         setStationActions((prev) => ({ ...prev, [erpCode]: json.entry }));
       }
@@ -288,7 +310,6 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
     try {
       const response = await fetch('/api/whatsapp/send-dispatch', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
       });
       const contentType = response.headers.get('content-type') || '';
       const payload = contentType.includes('application/json')
@@ -626,6 +647,11 @@ export const TankerDispatchReport: React.FC<TankerDispatchReportProps> = ({
                             }}
                             className="text-[11px] px-2 py-0.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 focus:outline-none focus:border-indigo-500"
                           />
+                          {stationActions[code]?.updatedBy && (
+                            <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                              Updated by {stationActions[code].updatedBy}
+                            </span>
+                          )}
                         </div>
                       </td>
 

@@ -255,9 +255,31 @@ test('POST /api/sales/ingest returns <5s verdict without awaiting forecast gener
 
   let statusCode = 200;
   let jsonPayload: any = null;
+  const unauthRes: any = {
+    status(code: number) { statusCode = code; return this; },
+    json(body: any) { jsonPayload = body; return this; },
+  };
+  await handler({ socket: { remoteAddress: '127.0.0.1' }, body: {} } as any, unauthRes);
+  assert.equal(statusCode, 403);
+  await handler({ socket: { remoteAddress: '127.0.0.1' }, authUser: { id: 2, username: 'tm', role: 'TM' }, body: {} } as any, unauthRes);
+  assert.equal(statusCode, 403);
+
+  statusCode = 200;
+  jsonPayload = null;
   const req: any = {
     socket: { remoteAddress: '127.0.0.1' },
-    get: (name: string) => (name.toLowerCase() === 'x-go-gas-email-request' ? 'authorized-client' : undefined),
+    authUser: {
+      id: 1,
+      username: 'admin',
+      displayName: 'Admin',
+      email: null,
+      role: 'ADMIN',
+      assignedStates: [],
+      assignedTm: null,
+      mustChangePassword: false,
+    },
+    ip: '127.0.0.1',
+    get: () => undefined,
     body: {
       fileName: 'sale.xlsx',
       base64Data: Buffer.from('stub-xlsx').toString('base64'),

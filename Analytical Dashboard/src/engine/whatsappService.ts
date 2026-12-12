@@ -1,21 +1,28 @@
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import whatsappWeb from 'whatsapp-web.js';
 import type { ExecutiveTelemetry, StationRecord, WhatsAppInboundResult } from '../types.js';
+import { atomicWriteFile } from './asyncFileStore.js';
+import { isLoaderConfigured, query, queryLoader } from './db.js';
 import {
   WHATSAPP_API_TOKEN,
   WHATSAPP_API_URL,
   WHATSAPP_AUTH_DIRECTORY,
   WHATSAPP_CHROME_EXECUTABLE_PATH,
+  WHATSAPP_CLOUD_ACCESS_TOKEN,
+  WHATSAPP_CLOUD_API_VERSION,
+  WHATSAPP_CLOUD_APP_SECRET,
+  WHATSAPP_CLOUD_PHONE_NUMBER_ID,
   WHATSAPP_ENABLED,
   WHATSAPP_RECIPIENT_NUMBERS,
 } from './config.js';
 import { handleInboundWhatsAppMessage } from './whatsappInbound.js';
+import { resolveProjectRoot } from './projectRoot.js';
 
 const { Client, LocalAuth } = whatsappWeb;
-const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../');
+const PROJECT_ROOT = resolveProjectRoot(import.meta.url);
 
 export interface WhatsAppLogEntry {
   id: string;
@@ -32,7 +39,7 @@ export interface WhatsAppServiceStatus {
   enabled: boolean;
   connected: boolean;
   status: 'ready' | 'pairing_required' | 'disabled';
-  provider: 'direct_gateway' | 'whatsapp_web';
+  provider: 'meta_cloud_api' | 'direct_gateway' | 'whatsapp_web';
   recipientCount: number;
   recipientsMasked: string[];
   qrCodeDataUrl?: string;
@@ -40,6 +47,13 @@ export interface WhatsAppServiceStatus {
   socketState?: string;
   socketHealthy?: boolean;
   lastSocketHealthyAt?: string;
+}
+
+export function isMetaCloudApiConfigured(): boolean {
+  return Boolean(
+    (process.env.WHATSAPP_CLOUD_PHONE_NUMBER_ID || WHATSAPP_CLOUD_PHONE_NUMBER_ID)?.trim() &&
+      (process.env.WHATSAPP_CLOUD_ACCESS_TOKEN || WHATSAPP_CLOUD_ACCESS_TOKEN)?.trim(),
+  );
 }
 
 export interface WhatsAppSessionState {
@@ -510,18 +524,25 @@ function registerGracefulShutdownHooks() {
   if (shutdownHooksRegistered) return;
   shutdownHooksRegistered = true;
   const gracefulClose = () => {
-    clearKeepAliveTimers();
-    const active = whatsappClient;
-    whatsappClient = null;
-    whatsappClientReady = false;
-    initializingClient = false;
-    if (active) {
-      void active.destroy().catch(() => {});
-    }
+    void shutdownWhatsAppClient();
   };
   process.once('SIGINT', gracefulClose);
   process.once('SIGTERM', gracefulClose);
   process.once('beforeExit', gracefulClose);
+}
+
+export async function shutdownWhatsAppClient(): Promise<void> {
+  clearKeepAliveTimers();
+  clearPairing();
+  const active = whatsappClient;
+  whatsappClient = null;
+  whatsappClientReady = false;
+  initializingClient = false;
+  if (active) {
+    await destroyClientAndReleaseLocks(active);
+  }
+  const baseDataPath = resolveProjectPath(WHATSAPP_AUTH_DIRECTORY);
+  releaseAuthOwnerLock(baseDataPath);
 }
 
 export function isRetryableWhatsAppInitializationError(error: unknown): boolean {
@@ -834,12 +855,74 @@ export function cleanStaleSessionLocks(baseDataPath: string): void {
   }
 }
 
+function getOwnerLockPath(baseDataPath: string): string {
+  return path.join(baseDataPath, '.owner.lock');
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readExternalLiveOwnerPid(baseDataPath: string): number | null {
+  try {
+    const lockFile = getOwnerLockPath(baseDataPath);
+    if (!fs.existsSync(lockFile)) return null;
+    const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf-8')) as { pid?: number };
+    const pid = Number(parsed?.pid || 0);
+    if (pid > 0 && pid !== process.pid && isProcessAlive(pid)) {
+      return pid;
+    }
+  } catch {
+    // Ignore stale/corrupt owner lock
+  }
+  return null;
+}
+
+function acquireAuthOwnerLock(baseDataPath: string): void {
+  try {
+    const target = getOwnerLockPath(baseDataPath);
+    if (!fs.existsSync(baseDataPath)) {
+      fs.mkdirSync(baseDataPath, { recursive: true });
+    }
+    const payload = JSON.stringify({
+      pid: process.pid,
+      mode: process.env.WHATSAPP_MODE || 'combined',
+      startedAt: new Date().toISOString(),
+    });
+    void atomicWriteFile(target, payload).catch(() => undefined);
+  } catch {
+    // Best-effort owner lock
+  }
+}
+
+function releaseAuthOwnerLock(baseDataPath: string): void {
+  try {
+    const lockFile = getOwnerLockPath(baseDataPath);
+    if (!fs.existsSync(lockFile)) return;
+    const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf-8')) as { pid?: number };
+    if (Number(parsed?.pid) === process.pid) {
+      fs.unlinkSync(lockFile);
+    }
+  } catch {
+    // Ignore lock cleanup error
+  }
+}
+
 /**
  * Terminates any orphaned headless Chrome processes still holding a lock on `.wwebjs_auth/session-*`
  * (for example after Ctrl+C or an abrupt terminal restart on Windows), without touching the user's
  * personal Chrome browser or deleting saved WhatsApp credentials.
  */
 function releaseOrphanedProfileBrowser(baseDataPath: string, clientId?: string): void {
+  if (readExternalLiveOwnerPid(baseDataPath) !== null) {
+    return;
+  }
   const targetDir = clientId !== undefined
     ? getProfileDirForClientId(baseDataPath, clientId)
     : baseDataPath;
@@ -847,16 +930,18 @@ function releaseOrphanedProfileBrowser(baseDataPath: string, clientId?: string):
 
   if (process.platform === 'win32') {
     try {
+      const normalizedTarget = path.resolve(targetDir);
       const psScript = [
         '$target = $env:GO_GAS_WA_PROFILE_DIR;',
+        '$targetFwd = $target -replace "\\\\", "/";',
         'if ($target) {',
         '  Get-CimInstance Win32_Process -Filter "Name = \'chrome.exe\'" |',
-        '    Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($target, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |',
+        '    Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf($target, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf($targetFwd, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } |',
         '    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
         '}',
       ].join(' ');
       execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-        env: { ...process.env, GO_GAS_WA_PROFILE_DIR: targetDir },
+        env: { ...process.env, GO_GAS_WA_PROFILE_DIR: normalizedTarget },
         stdio: 'ignore',
         timeout: 6000,
       });
@@ -876,12 +961,7 @@ function releaseOrphanedProfileBrowser(baseDataPath: string, clientId?: string):
 
 function rotateActiveClientId(baseDataPath: string): string {
   const nextClientId = `go-gas-${Date.now()}`;
-  try {
-    fs.mkdirSync(baseDataPath, { recursive: true });
-    fs.writeFileSync(getActiveClientIdFilePath(baseDataPath), nextClientId, 'utf-8');
-  } catch {
-    // ignore write warning
-  }
+  void atomicWriteFile(getActiveClientIdFilePath(baseDataPath), nextClientId).catch(() => undefined);
   return nextClientId;
 }
 
@@ -1141,7 +1221,23 @@ export function initializeWhatsAppClient(
 ) {
   registerGracefulShutdownHooks();
   if (onStateChange) sessionStateListener = onStateChange;
-  if (!WHATSAPP_ENABLED || whatsappClient || whatsappClientReady || initializingClient || initializationTask || clientRefreshTask) return;
+  if (!WHATSAPP_ENABLED) return;
+  if (isMetaCloudApiConfigured() || (WHATSAPP_API_URL && WHATSAPP_API_TOKEN)) {
+    updateSessionState({ connectionStatus: 'Ready', qrCodeData: '' });
+    return;
+  }
+  if (whatsappClient || whatsappClientReady || initializingClient || initializationTask || clientRefreshTask) return;
+
+  const baseDataPath = resolveProjectPath(WHATSAPP_AUTH_DIRECTORY);
+  const externalOwnerPid = readExternalLiveOwnerPid(baseDataPath);
+  if (externalOwnerPid !== null) {
+    updateSessionState({
+      connectionStatus: 'Disconnected',
+      qrCodeData: '',
+      connectionError: `WhatsApp Web browser session is managed by active worker PID ${externalOwnerPid}.`,
+    });
+    return;
+  }
 
   if (autoReconnectTimer) {
     clearTimeout(autoReconnectTimer);
@@ -1154,7 +1250,7 @@ export function initializeWhatsAppClient(
   const generation = ++currentInitGeneration;
   initializingClient = true;
   whatsappClientReady = false;
-  const baseDataPath = resolveProjectPath(WHATSAPP_AUTH_DIRECTORY);
+  acquireAuthOwnerLock(baseDataPath);
   const activeClientId = getActiveClientId(baseDataPath);
   // Release any orphaned headless Chrome left behind by a previous process before launching
   releaseOrphanedProfileBrowser(baseDataPath, activeClientId);
@@ -1315,18 +1411,19 @@ export function buildTankerDispatchWhatsAppMessage(
 
 export function getWhatsAppStatus(): WhatsAppServiceStatus {
   const recipients = parseRecipientNumbers();
+  const hasCloudApi = isMetaCloudApiConfigured();
   const hasGateway = Boolean(WHATSAPP_API_URL && WHATSAPP_API_TOKEN);
   const enabled = WHATSAPP_ENABLED;
-  const connected = enabled && (whatsappClientReady || hasGateway);
+  const connected = enabled && (hasCloudApi || whatsappClientReady || hasGateway);
 
   return {
     enabled,
     connected,
-    socketState: lastSocketState || undefined,
-    socketHealthy: hasGateway || (whatsappClientReady && classifySocketState(lastSocketState) === 'healthy'),
+    socketState: lastSocketState || (hasCloudApi ? 'CLOUD_API' : undefined),
+    socketHealthy: hasCloudApi || hasGateway || (whatsappClientReady && classifySocketState(lastSocketState) === 'healthy'),
     lastSocketHealthyAt: lastSocketHealthyAt ? new Date(lastSocketHealthyAt).toISOString() : undefined,
     status: !enabled ? 'disabled' : connected ? 'ready' : 'pairing_required',
-    provider: hasGateway ? 'direct_gateway' : 'whatsapp_web',
+    provider: hasCloudApi ? 'meta_cloud_api' : hasGateway ? 'direct_gateway' : 'whatsapp_web',
     recipientCount: recipients.length,
     recipientsMasked: recipients.map(maskPhoneNumber),
     lastSentAt: lastSentTimestamp ? new Date(lastSentTimestamp).toISOString() : undefined,
@@ -1335,6 +1432,79 @@ export function getWhatsAppStatus(): WhatsAppServiceStatus {
 
 export function getWhatsAppAuditLog(): WhatsAppLogEntry[] {
   return [...dispatchLogs].slice(-25).reverse();
+}
+
+export async function loadWhatsAppDispatchLogsFromDb(limit = 25): Promise<WhatsAppLogEntry[]> {
+  try {
+    const rows = await query<{
+      id: string;
+      occurred_at: string;
+      dispatch_type: 'briefing' | 'dispatch' | 'test';
+      recipient_count: number;
+      recipients: string[];
+      status: 'sent' | 'failed';
+      summary: string;
+      error_message?: string | null;
+    }>(
+      `SELECT id, occurred_at, dispatch_type, recipient_count, recipients, status, summary, error_message
+       FROM public.whatsapp_dispatch_logs
+       ORDER BY occurred_at DESC
+       LIMIT $1`,
+      [Math.min(100, Math.max(1, limit))],
+    );
+    if (rows.length > 0) {
+      return rows.map((r) => ({
+        id: r.id,
+        timestamp: r.occurred_at,
+        type: r.dispatch_type,
+        recipientCount: Number(r.recipient_count || 0),
+        recipients: Array.isArray(r.recipients) ? r.recipients : [],
+        status: r.status,
+        summary: r.summary,
+        ...(r.error_message ? { error: r.error_message } : {}),
+      }));
+    }
+  } catch {
+    // Table optional / not migrated yet
+  }
+  return getWhatsAppAuditLog();
+}
+
+export function verifyMetaWebhookSignature(rawBody: Buffer | string, signatureHeader?: string): boolean {
+  const secret = (process.env.WHATSAPP_CLOUD_APP_SECRET || WHATSAPP_CLOUD_APP_SECRET || '').trim();
+  if (!secret) return true;
+  if (!signatureHeader || !signatureHeader.startsWith('sha256=')) return false;
+  const providedHex = signatureHeader.slice('sha256='.length).trim();
+  const expectedHex = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  try {
+    const a = Buffer.from(providedHex, 'hex');
+    const b = Buffer.from(expectedHex, 'hex');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+export async function processCloudWebhookPayload(payload: any): Promise<number> {
+  const entries = Array.isArray(payload?.entry) ? payload.entry : [];
+  let processed = 0;
+  for (const entry of entries) {
+    const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+    for (const change of changes) {
+      const messages = Array.isArray(change?.value?.messages) ? change.value.messages : [];
+      for (const m of messages) {
+        const from = String(m?.from || '').trim();
+        const body = String(m?.text?.body || '').trim();
+        if (!from || !body) continue;
+        processed++;
+        const result = await activeInboundHandler({ fromPhone: from, body, now: new Date() });
+        if (result?.replySent) {
+          await sendWhatsAppMessage('dispatch', result.replySent, [from]).catch(() => undefined);
+        }
+      }
+    }
+  }
+  return processed;
 }
 
 async function ensureWhatsAppPageReady(client: InstanceType<typeof Client>): Promise<void> {
@@ -1541,14 +1711,16 @@ export async function sendWhatsAppMessage(
     throw new Error('Add recipient numbers in WhatsApp Automation Settings or set WHATSAPP_RECIPIENT_NUMBERS in your environment.');
   }
 
+  const useCloudApi = isMetaCloudApiConfigured();
   const gatewayUrl = WHATSAPP_API_URL;
   const gatewayToken = WHATSAPP_API_TOKEN;
-  if (Boolean(gatewayUrl) !== Boolean(gatewayToken)) {
+  if (!useCloudApi && Boolean(gatewayUrl) !== Boolean(gatewayToken)) {
     throw new Error('Both WHATSAPP_API_URL and WHATSAPP_API_TOKEN must be configured to use the WhatsApp gateway.');
   }
 
   // If a saved WhatsApp Web session is actively restoring on server boot or refresh, wait up to 45s for Ready
   if (
+    !useCloudApi &&
     !gatewayUrl &&
     !whatsappClientReady &&
     (initializingClient || clientRefreshTask || sessionState.connectionStatus.includes('Restoring')) &&
@@ -1563,7 +1735,7 @@ export async function sendWhatsAppMessage(
     }
   }
 
-  if (!gatewayUrl && (!whatsappClient || !whatsappClientReady)) {
+  if (!useCloudApi && !gatewayUrl && (!whatsappClient || !whatsappClientReady)) {
     if (sessionState.connectionStatus.includes('Restoring') || initializingClient) {
       throw new Error('WhatsApp Web is still restoring your saved session in the background. Please retry in 15–20 seconds (no QR scan needed).');
     }
@@ -1575,7 +1747,33 @@ export async function sendWhatsAppMessage(
 
   for (const phone of recipients) {
     try {
-      if (gatewayUrl && gatewayToken) {
+      if (useCloudApi) {
+        const phoneId = (process.env.WHATSAPP_CLOUD_PHONE_NUMBER_ID || WHATSAPP_CLOUD_PHONE_NUMBER_ID).trim();
+        const cloudToken = (process.env.WHATSAPP_CLOUD_ACCESS_TOKEN || WHATSAPP_CLOUD_ACCESS_TOKEN).trim();
+        const apiVersion = (process.env.WHATSAPP_CLOUD_API_VERSION || WHATSAPP_CLOUD_API_VERSION || 'v21.0').trim();
+        const digitsOnly = phone.replace(/\D/g, '');
+        const e164Phone = digitsOnly.length === 10 ? `91${digitsOnly}` : digitsOnly;
+        const graphUrl = `https://graph.facebook.com/${apiVersion}/${phoneId}/messages`;
+        const res = await fetch(graphUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cloudToken}`,
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: e164Phone,
+            type: 'text',
+            text: { preview_url: false, body: content },
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          throw new Error(`Meta Cloud API HTTP ${res.status}: ${errText.slice(0, 120)}`);
+        }
+      } else if (gatewayUrl && gatewayToken) {
         const res = await fetch(gatewayUrl, {
           method: 'POST',
           headers: {
@@ -1620,11 +1818,31 @@ export async function sendWhatsAppMessage(
     error: errors.length > 0 ? errors.join('; ') : undefined,
   };
   dispatchLogs.push(logEntry);
+  if (dispatchLogs.length > 100) {
+    dispatchLogs.splice(0, dispatchLogs.length - 100);
+  }
+  if (isLoaderConfigured()) {
+    void queryLoader(
+      `INSERT INTO public.whatsapp_dispatch_logs
+         (id, occurred_at, dispatch_type, recipient_count, recipients, status, summary, error_message)
+       VALUES ($1, $2::timestamptz, $3, $4, $5::jsonb, $6, $7, $8)`,
+      [
+        logEntry.id,
+        logEntry.timestamp,
+        logEntry.type,
+        logEntry.recipientCount,
+        JSON.stringify(logEntry.recipients),
+        logEntry.status,
+        logEntry.summary,
+        logEntry.error ?? null,
+      ],
+    ).catch(() => undefined);
+  }
   if (deliveryCount > 0) lastSentTimestamp = Date.now();
 
   if (deliveryCount === 0 && errors.length > 0) {
     // Dead socket / rejected messages: restart the browser with the saved session so the next send works.
-    if (!gatewayUrl && errors.some((e) => /socket is not connected|socket disconnected|stayed pending|timed out/i.test(e))) {
+    if (!useCloudApi && !gatewayUrl && errors.some((e) => /socket is not connected|socket disconnected|stayed pending|timed out/i.test(e))) {
       scheduleSessionRecovery('dispatch failed on stalled socket', 3000, false);
     }
     throw new Error(`Failed to dispatch WhatsApp messages: ${errors[0]}`);

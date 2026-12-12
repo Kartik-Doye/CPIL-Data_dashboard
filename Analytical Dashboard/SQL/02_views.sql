@@ -96,27 +96,28 @@ GROUP BY sale_date, COALESCE(NULLIF(TRIM(tm), ''), 'No TM');
 -- =========================================================================
 CREATE OR REPLACE VIEW v_station_period AS
 SELECT
-    sale_date,
-    erp_code,
-    MAX(alds_name)                                        AS alds_name,
-    COALESCE(NULLIF(TRIM(MAX(state)), ''), 'Unknown')     AS state,
-    COALESCE(NULLIF(TRIM(MAX(coordinator)), ''), 'Unknown') AS coordinator,
-    COALESCE(NULLIF(TRIM(MAX(tm)), ''), 'No TM')          AS tm,
-    MAX(type)                                             AS type,
-    SUM(sale_qty)                                         AS sale_qty,
-    SUM(COALESCE(net_total_collection, collection))       AS net_total_collection,
-    SUM(collection)                                       AS collection,
-    SUM(paytm)                                            AS paytm,
-    SUM(free_sale_litres)                                 AS free_sale_litres,
-    SUM(free_sale_rupees)                                 AS free_sale_rupees,
-    SUM(net_cash_collection)                              AS net_cash_collection,
-    SUM(COALESCE(NULLIF(new_rate, 0), erp_rate) * sale_qty) AS rsp_num,
-    SUM(COALESCE(effective_rsp, CASE WHEN sale_qty > 0 THEN COALESCE(net_total_collection, collection) / sale_qty ELSE 0 END) * sale_qty) AS eff_rsp_num,
+    s.sale_date,
+    s.erp_code,
+    MAX(s.alds_name)                                      AS alds_name,
+    COALESCE(MAX(m.to_state), NULLIF(TRIM(MAX(s.state)), ''), 'Unknown') AS state,
+    COALESCE(NULLIF(TRIM(MAX(s.coordinator)), ''), 'Unknown') AS coordinator,
+    COALESCE(NULLIF(TRIM(MAX(s.tm)), ''), 'No TM')        AS tm,
+    MAX(s.type)                                           AS type,
+    SUM(s.sale_qty)                                       AS sale_qty,
+    SUM(COALESCE(s.net_total_collection, s.collection))   AS net_total_collection,
+    SUM(s.collection)                                     AS collection,
+    SUM(s.paytm)                                          AS paytm,
+    SUM(s.free_sale_litres)                               AS free_sale_litres,
+    SUM(s.free_sale_rupees)                               AS free_sale_rupees,
+    SUM(s.net_cash_collection)                            AS net_cash_collection,
+    SUM(COALESCE(NULLIF(s.new_rate, 0), s.erp_rate) * s.sale_qty) AS rsp_num,
+    SUM(COALESCE(s.effective_rsp, CASE WHEN s.sale_qty > 0 THEN COALESCE(s.net_total_collection, s.collection) / s.sale_qty ELSE 0 END) * s.sale_qty) AS eff_rsp_num,
     -- latest closing dip (last value, never summed)
-    (ARRAY_AGG(closing_dip_in_ltr ORDER BY sale_date))[1] AS closing_dip,
-    MAX(remark)                                           AS remark
-FROM sale_tracker
-GROUP BY sale_date, erp_code;
+    (ARRAY_AGG(s.closing_dip_in_ltr ORDER BY s.sale_date))[1] AS closing_dip,
+    MAX(s.remark)                                         AS remark
+FROM sale_tracker s
+LEFT JOIN state_map m ON UPPER(TRIM(s.state)) = UPPER(TRIM(m.from_state))
+GROUP BY s.sale_date, s.erp_code;
 
 -- =========================================================================
 -- v_type_period: per date, per station type

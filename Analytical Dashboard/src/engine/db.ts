@@ -5,6 +5,7 @@
  * Connects to the configured external PostgreSQL database. The dashboard does
  * not substitute embedded or spreadsheet data when that database is unavailable.
  */
+import fs from 'node:fs';
 import pg from 'pg';
 import {
   DB_HOST,
@@ -20,7 +21,28 @@ import {
   DB_POOL_MAX,
   DB_LOADER_POOL_MAX,
   DB_IDLE_TIMEOUT_MS,
+  DB_SSL_MODE,
+  DB_SSL_CA_PATH,
 } from './config.js';
+
+function buildPgSslOptions(): pg.PoolConfig['ssl'] {
+  if (DB_SSL_MODE === 'disable') return false;
+  if (DB_SSL_MODE === 'verify-full') {
+    return {
+      rejectUnauthorized: true,
+      ...(DB_SSL_CA_PATH && fs.existsSync(DB_SSL_CA_PATH)
+        ? { ca: fs.readFileSync(DB_SSL_CA_PATH, 'utf-8') }
+        : {}),
+    };
+  }
+  // 'require' or 'prefer'
+  return {
+    rejectUnauthorized: false,
+    ...(DB_SSL_CA_PATH && fs.existsSync(DB_SSL_CA_PATH)
+      ? { ca: fs.readFileSync(DB_SSL_CA_PATH, 'utf-8') }
+      : {}),
+  };
+}
 
 const { Pool } = pg;
 
@@ -58,6 +80,7 @@ export function getPool(): pg.Pool | null {
       statement_timeout: DB_STATEMENT_TIMEOUT_MS,
       max: DB_POOL_MAX,
       idleTimeoutMillis: DB_IDLE_TIMEOUT_MS,
+      ssl: buildPgSslOptions(),
     });
 
     pool.on('error', (err: Error) => {
@@ -87,6 +110,7 @@ function getLoaderPool(): pg.Pool {
       statement_timeout: DB_STATEMENT_TIMEOUT_MS,
       max: DB_LOADER_POOL_MAX,
       idleTimeoutMillis: DB_IDLE_TIMEOUT_MS,
+      ssl: buildPgSslOptions(),
     });
     loaderPool.on('error', (err: Error) => {
       console.warn('[DB Loader Pool Warning]', err.message);
@@ -375,3 +399,5 @@ export async function closePool(): Promise<void> {
   isDbAvailable = null;
   lastDbError = null;
 }
+
+export const closeDbPools = closePool;

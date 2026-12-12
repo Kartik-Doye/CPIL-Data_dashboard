@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-sale_alds}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Set DB_ADMIN_PASSWORD in root .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./Analytical Dashboard/SQL:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${DB_NAME:-sale_alds}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  go-gas-web:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      WHATSAPP_MODE: worker-client
+      WHATSAPP_WORKER_URL: http://go-gas-whatsapp-worker:5051
+      CRON_ENABLED: "false"
+    ports:
+      - "${PORT:-5050}:5050"
+    volumes:
+      - ./backups:/app/backups
+
+  go-gas-whatsapp-worker:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      WHATSAPP_MODE: worker
+      WHATSAPP_WORKER_URL: http://0.0.0.0:5051
+      CRON_ENABLED: "true"
+    command: ["node", "dist-server/whatsappWorker.mjs"]
+    volumes:
+      - wa_auth:/app/.wwebjs_auth
+
+volumes:
+  pgdata:
+  wa_auth:

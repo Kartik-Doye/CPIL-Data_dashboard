@@ -294,12 +294,14 @@ if (IPC_BRIDGE && typeof process.send === 'function') {
       for (const [k, v] of Object.entries(res.getHeaders())) {
         if (v !== undefined) outHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
       }
+      const rawBuf = Buffer.concat(chunks);
       process.send?.({
         type: 'http-response',
         id: reqMsg.id,
         statusCode: res.statusCode,
         headers: outHeaders,
-        body: Buffer.concat(chunks).toString('utf-8'),
+        body: rawBuf.toString('utf-8'),
+        bodyBase64: rawBuf.toString('base64'),
       });
     });
 

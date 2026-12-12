@@ -381,9 +381,10 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
     const srv = await startServerHarness({ usePgShim: true, nodeEnv: 'production' });
     try {
       const day1Buf = await buildDailySalesWorkbookBuffer('day1');
+      const authHdrs = await srv.adminHeaders();
       const ingestRes = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: {
           fileName: 'day1.xlsx',
           base64Data: day1Buf.toString('base64'),
@@ -396,7 +397,7 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
       assert.equal(ingestJson.insertedRows, 7);
       assert.equal(ingestJson.saleDate, '2026-12-01');
 
-      const telRes = await srv.request('/api/telemetry?refresh=true');
+      const telRes = await srv.request('/api/telemetry?refresh=true', { headers: authHdrs });
       assert.equal(telRes.status, 200);
       const tel = telRes.json();
       assert.equal(tel.date, '2026-12-01');
@@ -404,13 +405,13 @@ describe('E2E Harness Self-Validation (Pre-M4 Baseline + R5 Safety)', () => {
       assert.ok(tel.states_summary.some((s: any) => s.state === 'TN'));
       assert.ok(!tel.states_summary.some((s: any) => /ELANGO/i.test(s.state)));
 
-      const histRes = await srv.request('/api/station/ dodo4 /history');
+      const histRes = await srv.request('/api/station/ dodo4 /history', { headers: authHdrs });
       assert.equal(histRes.status, 200);
       assert.equal(histRes.json().history.length, 1);
 
       const dispatchRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        headers: authHdrs,
         body: { saleDate: '2026-12-01' },
       });
       assert.equal(dispatchRes.status, 200);

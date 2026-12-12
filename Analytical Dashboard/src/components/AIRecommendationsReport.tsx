@@ -171,7 +171,6 @@ export const AIRecommendationsReport: React.FC<AIRecommendationsReportProps> = (
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-email-request': 'authorized-client',
         },
         body: JSON.stringify({
           providerPreference: providerPrefDraft,

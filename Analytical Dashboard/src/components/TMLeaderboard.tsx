@@ -58,7 +58,6 @@ export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-whatsapp-request': 'authorized-client',
         },
         body: JSON.stringify({
           contacts: tmContacts,
@@ -96,7 +95,6 @@ export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-whatsapp-request': 'authorized-client',
         },
         body: JSON.stringify({ tm: tmName, phone: tmContacts[tmName] }),
       });
@@ -118,7 +116,6 @@ export const TMLeaderboard: React.FC<TMLeaderboardProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-go-gas-whatsapp-request': 'authorized-client',
         },
         body: JSON.stringify({ batchMode: 'below_target' }),
       });

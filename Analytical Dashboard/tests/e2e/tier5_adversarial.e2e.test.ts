@@ -765,16 +765,17 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
     const Modal = requireExport<React.ComponentType<any>>(modalMod, 'SalesUploadModal', 'SalesUploadModal');
 
     const srv = await getSharedServer();
+    const authHdrs = await srv.adminHeaders();
     const d1Buf = await buildDailySalesWorkbookBuffer('day1');
     const d2Buf = await buildDailySalesWorkbookBuffer('day2');
     await srv.request('/api/sales/ingest', {
       method: 'POST',
-      headers: { 'x-go-gas-email-request': 'authorized-client' },
+      headers: authHdrs,
       body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
     });
     const d2Res = await srv.request('/api/sales/ingest', {
       method: 'POST',
-      headers: { 'x-go-gas-email-request': 'authorized-client' },
+      headers: authHdrs,
       body: { fileName: 'day2.xlsx', base64Data: d2Buf.toString('base64') },
     });
     assert.equal(d2Res.status, 200);
@@ -802,17 +803,18 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
     assert.doesNotThrow(() => fmtWa({} as any));
 
     const srv = await getSharedServer();
+    const authHdrs = await srv.adminHeaders();
     const d1Buf = await buildDailySalesWorkbookBuffer('day1');
     await srv.request('/api/sales/ingest', {
       method: 'POST',
-      headers: { 'x-go-gas-email-request': 'authorized-client' },
+      headers: authHdrs,
       body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
     });
 
     await srv.setTransportBehavior({ failWhatsAppWith: 'Mock 502 Bad Gateway' });
     const partialRes = await srv.request('/api/alerts/dispatch-now', {
       method: 'POST',
-      headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+      headers: authHdrs,
       body: { saleDate: '2026-12-01' },
     });
     assert.equal(partialRes.status, 200);
@@ -823,7 +825,7 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
     for (const badVerdict of [{}, [], 'bad-verdict']) {
       const badRes = await srv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        headers: authHdrs,
         body: { saleDate: '2026-12-01', verdict: badVerdict },
       });
       assert.equal(badRes.status, 400, `Expected HTTP 400 for malformed verdict: ${JSON.stringify(badVerdict)}`);
@@ -835,14 +837,15 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
       extraEnv: { WHATSAPP_ENABLED: 'false' },
     });
     try {
+      const disabledHdrs = await disabledSrv.adminHeaders();
       await disabledSrv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: disabledHdrs,
         body: { fileName: 'day1.xlsx', base64Data: d1Buf.toString('base64') },
       });
       const resDisabled = await disabledSrv.request('/api/alerts/dispatch-now', {
         method: 'POST',
-        headers: { 'x-go-gas-whatsapp-request': 'authorized-client' },
+        headers: disabledHdrs,
         body: { saleDate: '2026-12-01' },
       });
       assert.equal(resDisabled.status, 200);
@@ -1024,7 +1027,7 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
 
     const authorizedBench = await srv.request('/api/settings/benchmarks', {
       method: 'POST',
-      headers: { 'x-go-gas-email-request': 'authorized-client' },
+      headers: await srv.adminHeaders(),
       body: { tmTargets: { 'Elango R': 2500 }, stationTargets: { DODO4: 2500 } },
     });
     assert.equal(authorizedBench.status, 200);
@@ -1033,6 +1036,7 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
 
   it('T5-15 (R5): Rejects malformed upload payloads with 400 and serializes concurrent ingest & telemetry safely', async () => {
     const srv = await getSharedServer();
+    const authHdrs = await srv.adminHeaders();
 
     const malformedPayloads = [
       { fileName: 'corrupt.xlsx', base64Data: Buffer.from('not-a-zip-archive').toString('base64') },
@@ -1043,7 +1047,7 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
     for (const payload of malformedPayloads) {
       const res = await srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: payload,
       });
       assert.equal(res.status, 400, `Expected 400 for malformed payload ${JSON.stringify(payload.fileName)}`);
@@ -1054,12 +1058,12 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
     const [r1, r2] = await Promise.all([
       srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: reqBody,
       }),
       srv.request('/api/sales/ingest', {
         method: 'POST',
-        headers: { 'x-go-gas-email-request': 'authorized-client' },
+        headers: authHdrs,
         body: reqBody,
       }),
     ]);
@@ -1069,9 +1073,9 @@ describe('Tier 5 E2E: Adversarial White-Box Hardening (T5-01..T5-16)', () => {
     assert.equal(Number(rowsRes.rows[0]?.cnt), 7);
 
     const [t1, t2, t3] = await Promise.all([
-      srv.request('/api/telemetry?refresh=true'),
-      srv.request('/api/telemetry?refresh=true'),
-      srv.request('/api/telemetry?refresh=true'),
+      srv.request('/api/telemetry?refresh=true', { headers: authHdrs }),
+      srv.request('/api/telemetry?refresh=true', { headers: authHdrs }),
+      srv.request('/api/telemetry?refresh=true', { headers: authHdrs }),
     ]);
     assert.deepEqual([t1.status, t2.status, t3.status], [200, 200, 200]);
     assert.equal(t1.json().date, t2.json().date);

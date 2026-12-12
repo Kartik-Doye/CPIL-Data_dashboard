@@ -36,7 +36,6 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-go-gas-email-request': 'authorized-client',
           },
           body: JSON.stringify({ base64Data: String(reader.result || '') }),
         });

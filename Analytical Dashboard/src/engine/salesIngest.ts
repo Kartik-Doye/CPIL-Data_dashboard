@@ -1,12 +1,9 @@
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
-import crypto from 'crypto';
 import { readSpreadsheetRows, SpreadsheetRow } from './excel.js';
 import { estimateSchemeDiscount } from '../../../Manual Work/schemeDiscount.js';
 import { query, isLoaderConfigured, withLoaderTransaction } from './db.js';
 import type { IngestionVerdict } from '../types.js';
 import { buildIngestionVerdict, type PriorSaleRowForVerdict } from './ingestionVerdict.js';
+import { normalizeStateCode } from './analyticsViews.js';
 
 export interface SalesIngestVerdictContext {
   priorRows?: PriorSaleRowForVerdict[];
@@ -248,17 +245,7 @@ export function validateSpreadsheetSalesRows(rawRows: SpreadsheetRow[]): {
 }
 
 async function parseWorkbookBuffer(buffer: Buffer): Promise<SpreadsheetRow[]> {
-  const tempPath = path.join(os.tmpdir(), `gogas_upload_${crypto.randomUUID()}.xlsx`);
-  fs.writeFileSync(tempPath, buffer);
-  try {
-    return await readSpreadsheetRows(tempPath);
-  } finally {
-    try {
-      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    } catch {
-      // ignore temp cleanup warning
-    }
-  }
+  return readSpreadsheetRows(buffer);
 }
 
 export async function previewSalesWorkbookBuffer(
@@ -377,12 +364,29 @@ export async function ingestSalesWorkbookBuffer(
       await client.query('DELETE FROM sale_tracker WHERE sale_date = $1', [saleDate]);
     }
 
+    const mappingStateByErp = new Map<string, string>();
+    try {
+      const mappingRows = await client.query<{ erp_code: string; state: string }>(
+        'SELECT erp_code, state FROM station_contact_mapping',
+      );
+      for (const m of mappingRows.rows) {
+        if (m.erp_code && m.state) {
+          mappingStateByErp.set(String(m.erp_code).trim().toUpperCase(), String(m.state).trim());
+        }
+      }
+    } catch {
+      // Table optional
+    }
+
     let totalSaleQty = 0;
     let totalCollection = 0;
     for (const row of rows) {
+      const mappedFallback = mappingStateByErp.get(row.erp_code.trim().toUpperCase());
+      const normalizedState = normalizeStateCode(row.state, mappedFallback);
+      const cleanState = normalizedState !== 'OTHER' ? normalizedState : row.state;
       try {
         await client.query(insertSql, [
-          row.erp_code, row.alds_name, row.state, row.tm, row.coordinator, row.type, row.tank_cap,
+          row.erp_code, row.alds_name, cleanState, row.tm, row.coordinator, row.type, row.tank_cap,
           row.sale_qty, row.collection, row.new_rate, row.other, row.diff, row.erp_rate, row.ret_test_cal,
           row.free_sale_litres, row.free_sale_rupees, row.scheme, row.paytm, row.net_cash_collection,
           row.closing_dip_in_ltr, row.remark, row.net_total_collection, row.effective_rsp,

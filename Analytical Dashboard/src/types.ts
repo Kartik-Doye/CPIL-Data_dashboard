@@ -908,5 +908,7 @@ export interface StationHistoryResponse {
     status: string;
     note: string;
     updatedAt: string;
+    version?: number;
+    updatedBy?: string;
   } | null;
 }

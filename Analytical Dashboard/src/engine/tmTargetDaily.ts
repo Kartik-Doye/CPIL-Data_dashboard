@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
+import { Readable } from 'node:stream';
+import { atomicWriteFile } from './asyncFileStore.js';
+import { loadAppSettingWithMeta, setSettingFireAndForget } from './runtimeSettingsStore.js';
 
 export interface MonthlyHistoricalAchievement {
   monthLabel: string;
@@ -396,6 +399,16 @@ export async function loadTmTargetDailyFromFile(
 
   const resolvedPath = candidates.find((p) => fs.existsSync(p));
   if (!resolvedPath) {
+    if (cachedSummary) return cachedSummary;
+    try {
+      const dbMeta = await loadAppSettingWithMeta<TmTargetDailySummary | null>('tm_target_daily_cached', null, true);
+      if (dbMeta.value && dbMeta.value.stationCount > 0) {
+        cachedSummary = dbMeta.value;
+        return dbMeta.value;
+      }
+    } catch {
+      // Fallback unavailable
+    }
     return null;
   }
 
@@ -414,6 +427,22 @@ export async function loadTmTargetDailyFromFile(
   cachedSummary = summary;
   cachedMtimeMs = stat.mtimeMs;
   cachedFilePath = resolvedPath;
+  setSettingFireAndForget('tm_target_daily_cached', summary, 'tm-target-loader');
+  return summary;
+}
+
+export async function uploadTmTargetDailyBuffer(
+  buffer: Buffer,
+  destPath = path.resolve(process.cwd(), 'TM Target Daily.xlsx'),
+): Promise<TmTargetDailySummary> {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.read(Readable.from([buffer]));
+  const summary = parseTmTargetDailyWorkbook(workbook, destPath, Date.now());
+  await atomicWriteFile(destPath, buffer);
+  cachedSummary = summary;
+  cachedMtimeMs = summary.mtimeMs;
+  cachedFilePath = destPath;
+  setSettingFireAndForget('tm_target_daily_cached', summary, 'tm-target-upload');
   return summary;
 }
 

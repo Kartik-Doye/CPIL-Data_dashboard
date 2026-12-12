@@ -48,12 +48,12 @@ const DEFAULT_STATE_MAP: Array<{ from_state: string; to_state: string }> = [
   { from_state: 'HARYANA', to_state: 'HR' },
 ];
 
-const DEFAULT_SETTINGS: Array<{ key: string; value: any }> = [
-  { key: 'status_bands', value: { achievedPct: 100, nearPct: 90, belowPct: 75 } },
-  { key: 'station_target_bands', value: { achieved: 100, on_track: 85, at_risk: 65 } },
-  { key: 'week_rules', value: { week_start: 'Monday' } },
-  { key: 'financial_year', value: { start_month: 4 } },
-  { key: 'weekend', value: { days: ['Saturday', 'Sunday'] } },
+const DEFAULT_SETTINGS: Array<{ key: string; value: any; version?: number; updated_by?: string | null; updated_at?: string }> = [
+  { key: 'status_bands', value: { achievedPct: 100, nearPct: 90, belowPct: 75 }, version: 1, updated_by: 'system' },
+  { key: 'station_target_bands', value: { achieved: 100, on_track: 85, at_risk: 65 }, version: 1, updated_by: 'system' },
+  { key: 'week_rules', value: { week_start: 'Monday' }, version: 1, updated_by: 'system' },
+  { key: 'financial_year', value: { start_month: 4 }, version: 1, updated_by: 'system' },
+  { key: 'weekend', value: { days: ['Saturday', 'Sunday'] }, version: 1, updated_by: 'system' },
 ];
 
 const KNOWN_TABLES = new Set([
@@ -66,6 +66,13 @@ const KNOWN_TABLES = new Set([
   'whatsapp_inbound_log',
   'tm_rank_snapshots',
   'forecast_feedback',
+  'schema_migrations',
+  'app_users',
+  'app_sessions',
+  'station_actions',
+  'audit_logs',
+  'whatsapp_dispatch_logs',
+  'ai_recommendation_cache',
 ]);
 
 function stripSqlComments(sql: string): string {
@@ -168,6 +175,9 @@ const BOT_LOADER_NO_DELETE_TABLES = new Set([
   'whatsapp_inbound_log',
   'tm_rank_snapshots',
   'station_contact_mapping',
+  'audit_logs',
+  'app_users',
+  'app_sessions',
 ]);
 
 function unwrapBalancedParens(input: string): string {
@@ -349,6 +359,9 @@ export class PgShimDatabase {
     this.tables.get('settings')!.rows = DEFAULT_SETTINGS.map((r) => ({
       key: r.key,
       value: structuredClone(r.value),
+      version: r.version ?? 1,
+      updated_by: r.updated_by ?? null,
+      updated_at: new Date().toISOString(),
     }));
     this.txSnapshot = null;
     this.txClientId = null;
@@ -541,6 +554,56 @@ export class PgShimDatabase {
       if (dupIdx !== -1) {
         throw new PgShimError('duplicate key value violates unique constraint "forecast_feedback_pkey"', '23505', 'forecast_feedback_pkey');
       }
+    } else if (tableName === 'app_users') {
+      if (!row.username || !row.display_name || !row.password_hash || !row.role) {
+        throw new PgShimError('null value in app_users violates not-null constraint', '23502');
+      }
+      if (!['ADMIN', 'EXECUTIVE', 'STATE_HEAD', 'TM', 'LOGISTICS'].includes(String(row.role))) {
+        throw new PgShimError('new row for relation "app_users" violates check constraint "app_users_role_check"', '23514', 'app_users_role_check');
+      }
+      const dupIdx = existingRows.findIndex(
+        (r, i) => i !== ignoreIndex && String(r.username).toLowerCase() === String(row.username).toLowerCase(),
+      );
+      if (dupIdx !== -1) {
+        throw new PgShimError('duplicate key value violates unique constraint "app_users_username_key"', '23505', 'app_users_username_key');
+      }
+    } else if (tableName === 'app_sessions') {
+      if (!row.session_id || row.user_id === undefined || row.user_id === null || !row.csrf_token || !row.expires_at) {
+        throw new PgShimError('null value in app_sessions violates not-null constraint', '23502');
+      }
+      const dupIdx = existingRows.findIndex((r, i) => i !== ignoreIndex && String(r.session_id) === String(row.session_id));
+      if (dupIdx !== -1) {
+        throw new PgShimError('duplicate key value violates unique constraint "app_sessions_pkey"', '23505', 'app_sessions_pkey');
+      }
+    } else if (tableName === 'station_actions') {
+      if (!row.sale_date || !row.erp_code || !row.status) {
+        throw new PgShimError('null value in station_actions violates not-null constraint', '23502');
+      }
+      if (!['Open', 'Tanker Dispatched', 'Dispenser Maintenance', 'Stock Confirmed', 'Resolved'].includes(String(row.status))) {
+        throw new PgShimError('new row for relation "station_actions" violates check constraint "station_actions_status_check"', '23514', 'station_actions_status_check');
+      }
+      const d = normalizeDateStr(row.sale_date);
+      const dupIdx = existingRows.findIndex(
+        (r, i) => i !== ignoreIndex && normalizeDateStr(r.sale_date) === d && String(r.erp_code) === String(row.erp_code),
+      );
+      if (dupIdx !== -1) {
+        throw new PgShimError('duplicate key value violates unique constraint "station_actions_pkey"', '23505', 'station_actions_pkey');
+      }
+    } else if (tableName === 'schema_migrations') {
+      const dupIdx = existingRows.findIndex((r, i) => i !== ignoreIndex && String(r.version) === String(row.version));
+      if (dupIdx !== -1) {
+        throw new PgShimError('duplicate key value violates unique constraint "schema_migrations_pkey"', '23505', 'schema_migrations_pkey');
+      }
+    } else if (tableName === 'whatsapp_dispatch_logs') {
+      const dupIdx = existingRows.findIndex((r, i) => i !== ignoreIndex && String(r.id) === String(row.id));
+      if (dupIdx !== -1) {
+        throw new PgShimError('duplicate key value violates unique constraint "whatsapp_dispatch_logs_pkey"', '23505', 'whatsapp_dispatch_logs_pkey');
+      }
+    } else if (tableName === 'ai_recommendation_cache') {
+      const dupIdx = existingRows.findIndex((r, i) => i !== ignoreIndex && String(r.cache_key) === String(row.cache_key));
+      if (dupIdx !== -1) {
+        throw new PgShimError('duplicate key value violates unique constraint "ai_recommendation_cache_pkey"', '23505', 'ai_recommendation_cache_pkey');
+      }
     }
   }
 
@@ -602,6 +665,57 @@ export class PgShimDatabase {
       if (typeof out.value === 'string') {
         try { out.value = JSON.parse(out.value); } catch { /* keep string */ }
       }
+      out.version = out.version !== undefined ? Number(out.version) : 1;
+      out.updated_by = out.updated_by ?? null;
+      out.updated_at = out.updated_at ?? nowIso;
+    } else if (tableName === 'app_users') {
+      if (out.id === undefined) out.id = ++store.seq;
+      if (typeof out.assigned_states === 'string') {
+        try { out.assigned_states = JSON.parse(out.assigned_states); } catch { out.assigned_states = []; }
+      }
+      out.assigned_states = out.assigned_states ?? [];
+      out.assigned_tm = out.assigned_tm ?? null;
+      out.email = out.email ?? null;
+      out.is_active = out.is_active !== undefined ? Boolean(out.is_active) : true;
+      out.must_change_password = out.must_change_password !== undefined ? Boolean(out.must_change_password) : false;
+      out.failed_login_attempts = Number(out.failed_login_attempts ?? 0);
+      out.locked_until = out.locked_until ?? null;
+      out.last_login_at = out.last_login_at ?? null;
+      out.created_at = out.created_at ?? nowIso;
+      out.updated_at = out.updated_at ?? nowIso;
+    } else if (tableName === 'app_sessions') {
+      out.ip_address = out.ip_address ?? null;
+      out.user_agent = out.user_agent ?? null;
+      out.revoked_at = out.revoked_at ?? null;
+      out.created_at = out.created_at ?? nowIso;
+    } else if (tableName === 'station_actions') {
+      out.sale_date = normalizeDateStr(out.sale_date);
+      out.note = out.note ?? '';
+      out.version = out.version !== undefined ? Number(out.version) : 1;
+      out.updated_by = out.updated_by ?? null;
+      out.updated_at = out.updated_at ?? nowIso;
+    } else if (tableName === 'audit_logs') {
+      if (out.id === undefined) out.id = ++store.seq;
+      if (typeof out.details === 'string') {
+        try { out.details = JSON.parse(out.details); } catch { out.details = {}; }
+      }
+      out.details = out.details ?? {};
+      out.occurred_at = out.occurred_at ?? nowIso;
+    } else if (tableName === 'whatsapp_dispatch_logs') {
+      if (typeof out.recipients === 'string') {
+        try { out.recipients = JSON.parse(out.recipients); } catch { out.recipients = []; }
+      }
+      out.recipients = out.recipients ?? [];
+      out.recipient_count = Number(out.recipient_count ?? 0);
+      out.occurred_at = out.occurred_at ?? nowIso;
+    } else if (tableName === 'ai_recommendation_cache') {
+      if (typeof out.report === 'string') {
+        try { out.report = JSON.parse(out.report); } catch { /* keep string */ }
+      }
+      if (out.sale_date) out.sale_date = normalizeDateStr(out.sale_date);
+      out.created_at = out.created_at ?? nowIso;
+    } else if (tableName === 'schema_migrations') {
+      out.applied_at = out.applied_at ?? nowIso;
     }
     return out;
   }
@@ -651,6 +765,11 @@ export class PgShimDatabase {
       const m = clean.match(/^SELECT\s+1(?:\s+AS\s+([a-zA-Z0-9_]+))?$/i);
       const col = m?.[1] || '?column?';
       return { rows: [{ [col]: 1 } as unknown as T], rowCount: 1 };
+    }
+
+    // Advisory lock/unlock probes for single-leader cron coordination
+    if (/^SELECT\s+pg_(?:try_)?advisory_(?:un)?lock\s*\(/i.test(clean)) {
+      return { rows: [{ locked: true } as unknown as T], rowCount: 1 };
     }
 
     // to_regclass check
@@ -756,10 +875,10 @@ export class PgShimDatabase {
       return { rows: [], rowCount: 0 };
     }
 
-    // CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx> ON <table> (<cols>)
+    // CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx> ON <table> (<cols/expr>)
     if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(clean)) {
       const m = clean.match(
-        /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[a-zA-Z0-9_."]+\s+ON\s+([a-zA-Z0-9_."]+)\s*\(([^)]+)\)$/i,
+        /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[a-zA-Z0-9_."]+\s+ON\s+([a-zA-Z0-9_."]+)\s*\(([\s\S]+)\)$/i,
       );
       if (!m || /[@#$\\;]/.test(clean)) {
         throw new PgShimError(`syntax error in CREATE INDEX: ${clean.slice(0, 100)}`, '42601');
@@ -889,7 +1008,8 @@ export class PgShimDatabase {
           if (/^NOTHING$/i.test(onConflictMatch[2].trim())) {
             continue;
           }
-          const setClause = onConflictMatch[3].trim();
+          const rawSetClause = onConflictMatch[3].trim();
+          const setClause = rawSetClause.replace(/\bWHERE\s+[\s\S]+$/i, '').trim();
           const updated = { ...store.rows[conflictIdx] };
           for (const assign of splitTopLevelCommas(setClause)) {
             const eqIdx = assign.indexOf('=');
@@ -897,8 +1017,11 @@ export class PgShimDatabase {
             const targetCol = stripIdentifier(assign.slice(0, eqIdx));
             const rhs = assign.slice(eqIdx + 1).trim();
             const excludedMatch = rhs.match(/^EXCLUDED\.([a-zA-Z0-9_"]+)$/i);
+            const addMatch = rhs.match(/^(?:[a-zA-Z0-9_"]+\.)?([a-zA-Z0-9_"]+)\s*\+\s*(.+)$/);
             if (excludedMatch) {
               updated[targetCol] = candidate[stripIdentifier(excludedMatch[1])];
+            } else if (addMatch && stripIdentifier(addMatch[1]) === targetCol) {
+              updated[targetCol] = Number(updated[targetCol] || 0) + Number(parseSqlLiteral(addMatch[2], params) || 0);
             } else {
               updated[targetCol] = parseSqlLiteral(rhs, params);
             }
