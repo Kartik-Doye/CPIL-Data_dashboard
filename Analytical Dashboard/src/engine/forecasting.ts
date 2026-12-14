@@ -1239,7 +1239,9 @@ export function generateForecast(
         source: 'walk_forward' as const,
         station_remark_signals: [],
       })),
-  ].slice(0, 10);
+  ]
+    .sort((a, b) => b.target_date.localeCompare(a.target_date))
+    .slice(0, 10);
 
   const recentForecastOutcomes = combined10DayOutcomes.map(outcome => {
     const componentPredictions: Array<[ForecastModel, number]> = ([
@@ -1308,7 +1310,7 @@ export function generateForecast(
     };
   });
 
-  const outcomesForReview = savedRecentOutcomes.length > 0 ? savedRecentOutcomes : combined10DayOutcomes;
+  const outcomesForReview = combined10DayOutcomes;
   let bestRecentModelName = 'holt winters';
   if (outcomesForReview.length > 0) {
     const modelPredictions: Record<EnsembleModel, (outcome: typeof outcomesForReview[number]) => number> = {
@@ -1337,7 +1339,7 @@ export function generateForecast(
     if (modelMapes.length > 0) {
       bestRecentModelName = modelMapes[0].model.replace(/_/g, ' ');
       reasons.push(
-        `Best-performing model in these saved outcomes was ${bestRecentModelName} (${modelMapes[0].mape.toFixed(1)}% MAPE); recent model errors are fed back into ensemble weights.`,
+        `Best-performing model in these recent outcomes was ${bestRecentModelName} (${modelMapes[0].mape.toFixed(1)}% MAPE); recent model errors are fed back into ensemble weights.`,
       );
     }
   }

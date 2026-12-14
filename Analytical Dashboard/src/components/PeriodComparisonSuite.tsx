@@ -9,11 +9,12 @@ import {
   BarChart3,
   Layers,
 } from 'lucide-react';
-import { ExecutiveTelemetry, StationRecord } from '../types';
+import { DailyHistoricalPoint, ExecutiveTelemetry, StationRecord } from '../types';
 import { fmtQty, fmtCurrency, fmtLakhs, escapeCsvCell } from '../engine/formatting';
 
 interface PeriodComparisonSuiteProps {
   data: ExecutiveTelemetry;
+  history?: DailyHistoricalPoint[];
   stations: StationRecord[];
   isCompact?: boolean;
   onSelectStation?: (station: StationRecord) => void;
@@ -21,12 +22,14 @@ interface PeriodComparisonSuiteProps {
 
 export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
   data,
+  history,
   stations,
   isCompact = false,
   onSelectStation,
 }) => {
   const [subView, setSubView] = useState<'dod' | 'weekly' | 'intramonth' | 'mom' | 'quarterly' | 'weekend'>('dod');
   const [dodFilter, setDodFilter] = useState<'all' | 'gainers' | 'decliners'>('all');
+  const historyPoints = history || data.history_30d || [];
 
   // 1. Day-over-Day (DoD) Station & State Comparison (Report 4)
   const dodRows = useMemo(() => {
@@ -60,12 +63,11 @@ export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
 
   // 2. Weekly Performance & 7-Day Moving Average (Reports 5 & 6)
   const weeklyRows = useMemo(() => {
-    const history = data.history_30d || [];
     const buckets = new Map<
       string,
       { weekStart: string; weekEnd: string; days: number; totalSale: number; totalColl: number; maxActive: number }
     >();
-    for (const pt of history) {
+    for (const pt of historyPoints) {
       const d = new Date(`${pt.date}T00:00:00Z`);
       if (Number.isNaN(d.getTime())) continue;
       // Monday-start week
@@ -100,7 +102,7 @@ export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
         wowDailyPct,
       };
     });
-  }, [data.history_30d]);
+  }, [historyPoints]);
 
   // 3. Month-on-Month (MoM) & Network Expansion (Reports 7 & 20)
   const monthlyRows = useMemo(() => {
@@ -138,11 +140,10 @@ export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
 
   // 4. Weekend vs Weekday Dynamics (Report 18)
   const weekdayDynamics = useMemo(() => {
-    const history = data.history_30d || [];
     const order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
     const map = new Map<string, { count: number; totalSale: number; totalColl: number }>();
     for (const dName of order) map.set(dName, { count: 0, totalSale: 0, totalColl: 0 });
-    for (const pt of history) {
+    for (const pt of historyPoints) {
       const cur = map.get(pt.day_name) || { count: 0, totalSale: 0, totalColl: 0 };
       cur.count += 1;
       cur.totalSale += pt.sale_qty;
@@ -170,16 +171,15 @@ export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
       weekdayMean > 0 ? Number((((weekendMean - weekdayMean) / weekdayMean) * 100).toFixed(1)) : null;
 
     return { rows, weekdayMean, weekendMean, weekendDiffPct };
-  }, [data.history_30d]);
+  }, [historyPoints]);
 
   // 5. Intra-Month Week 1/2/3/4 Slices (Report 17)
   const intraMonthSlices = useMemo(() => {
-    const history = data.history_30d || [];
     const buckets = new Map<
       string,
       { month: string; slice: string; days: number; totalSale: number; totalColl: number }
     >();
-    for (const pt of history) {
+    for (const pt of historyPoints) {
       const d = new Date(`${pt.date}T00:00:00Z`);
       if (Number.isNaN(d.getTime())) continue;
       const monthKey = pt.date.slice(0, 7);
@@ -212,16 +212,15 @@ export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
         avgDailySale: item.days > 0 ? Math.round(item.totalSale / item.days) : 0,
         avgDailyColl: item.days > 0 ? Math.round(item.totalColl / item.days) : 0,
       }));
-  }, [data.history_30d]);
+  }, [historyPoints]);
 
   // 6. Financial Year Quarterly Analysis Q1–Q4 (Report 19)
   const quarterlyRows = useMemo(() => {
-    const history = data.history_30d || [];
     const buckets = new Map<
       string,
       { fyQuarter: string; days: number; totalSale: number; totalColl: number; peakActive: number }
     >();
-    for (const pt of history) {
+    for (const pt of historyPoints) {
       const d = new Date(`${pt.date}T00:00:00Z`);
       if (Number.isNaN(d.getTime())) continue;
       const year = d.getUTCFullYear();
@@ -261,7 +260,7 @@ export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
         qoqPct,
       };
     });
-  }, [data.history_30d]);
+  }, [historyPoints]);
 
   const exportDoDCSV = () => {
     const headers = [
@@ -738,7 +737,7 @@ export const PeriodComparisonSuite: React.FC<PeriodComparisonSuiteProps> = ({
                   <tr>
                     <th className="py-3 px-4">Day of Week</th>
                     <th className="py-3 px-3">Classification</th>
-                    <th className="py-3 px-3 text-center">Observed Days (30d Window)</th>
+                    <th className="py-3 px-3 text-center">Observed Days ({historyPoints.length}-day Window)</th>
                     <th className="py-3 px-4 text-right">Average Daily Sales (L)</th>
                     <th className="py-3 px-4 text-right">Average Daily Collections (₹)</th>
                   </tr>

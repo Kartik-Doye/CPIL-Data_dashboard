@@ -875,47 +875,45 @@ async function readCachedReport(
   return null;
 }
 
-function writeCachedReport(cacheKey: string, report: ExecutiveRecommendationReport): void {
+async function writeCachedReport(cacheKey: string, report: ExecutiveRecommendationReport): Promise<void> {
   memoryReportCache.set(cacheKey, report);
-  void (async () => {
-    let savedToDb = false;
-    if (isLoaderConfigured()) {
-      try {
-        await queryLoader(
-          `INSERT INTO public.ai_recommendation_cache (cache_key, sale_date, report, created_at)
-           VALUES ($1, $2::date, $3::jsonb, NOW())
-           ON CONFLICT (cache_key) DO UPDATE SET
-             sale_date = EXCLUDED.sale_date,
-             report = EXCLUDED.report,
-             created_at = NOW()`,
-          [cacheKey, report.date || null, JSON.stringify(report)],
-        );
-        savedToDb = true;
-      } catch {
-        // Fallback to async disk cache
-      }
+  let savedToDb = false;
+  if (isLoaderConfigured()) {
+    try {
+      await queryLoader(
+        `INSERT INTO public.ai_recommendation_cache (cache_key, sale_date, report, created_at)
+         VALUES ($1, $2::date, $3::jsonb, NOW())
+         ON CONFLICT (cache_key) DO UPDATE SET
+           sale_date = EXCLUDED.sale_date,
+           report = EXCLUDED.report,
+           created_at = NOW()`,
+        [cacheKey, report.date || null, JSON.stringify(report)],
+      );
+      savedToDb = true;
+    } catch {
+      // Fallback to async disk cache
     }
-    if (!savedToDb && process.env.E2E_IPC_BRIDGE !== '1') {
-      try {
-        let store: DiskCacheStore = { entries: {} };
-        if (fs.existsSync(RECOMMENDATIONS_CACHE_PATH)) {
-          const parsed = JSON.parse(await fs.promises.readFile(RECOMMENDATIONS_CACHE_PATH, 'utf-8'));
-          if (parsed?.entries && typeof parsed.entries === 'object') {
-            store = parsed;
-          }
+  }
+  if (!savedToDb && process.env.E2E_IPC_BRIDGE !== '1' && process.env.NODE_ENV !== 'test') {
+    try {
+      let store: DiskCacheStore = { entries: {} };
+      if (fs.existsSync(RECOMMENDATIONS_CACHE_PATH)) {
+        const parsed = JSON.parse(await fs.promises.readFile(RECOMMENDATIONS_CACHE_PATH, 'utf-8'));
+        if (parsed?.entries && typeof parsed.entries === 'object') {
+          store = parsed;
         }
-        store.entries[cacheKey] = report;
-        const keys = Object.keys(store.entries);
-        while (keys.length > 10) {
-          const oldest = keys.shift();
-          if (oldest) delete store.entries[oldest];
-        }
-        await atomicWriteJson(RECOMMENDATIONS_CACHE_PATH, store);
-      } catch {
-        // ignore disk cache write warning
       }
+      store.entries[cacheKey] = report;
+      const keys = Object.keys(store.entries);
+      while (keys.length > 10) {
+        const oldest = keys.shift();
+        if (oldest) delete store.entries[oldest];
+      }
+      await atomicWriteJson(RECOMMENDATIONS_CACHE_PATH, store);
+    } catch {
+      // ignore disk cache write warning
     }
-  })();
+  }
 }
 
 export async function generateExecutiveRecommendations(
@@ -1024,7 +1022,7 @@ export async function generateExecutiveRecommendations(
         logistics_opportunities: evidencePack.logistics_opportunities,
         evidence_ledger: evidencePack.evidence_ledger,
       };
-      writeCachedReport(cacheKey, report);
+      await writeCachedReport(cacheKey, report);
       return report;
     }
 
@@ -1052,7 +1050,7 @@ export async function generateExecutiveRecommendations(
       evidence_ledger: evidencePack.evidence_ledger,
     };
 
-    writeCachedReport(cacheKey, report);
+    await writeCachedReport(cacheKey, report);
     return report;
   })().finally(() => {
     inFlightGenerations.delete(cacheKey);

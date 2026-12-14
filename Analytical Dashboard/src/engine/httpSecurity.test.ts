@@ -27,12 +27,12 @@ function createMockReqRes(method = 'GET', url = '/api/test', headers: Record<str
   const origWrite = res.write.bind(res);
   const origEnd = res.end.bind(res);
   res.write = (chunk: any, enc?: any, cb?: any) => {
-    if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'));
+    if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8'));
     return origWrite(chunk, enc, cb);
   };
   res.end = (chunk?: any, enc?: any, cb?: any) => {
     if (chunk && typeof chunk !== 'function') {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'));
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? (enc as BufferEncoding) : 'utf8'));
     }
     return origEnd(chunk, enc, cb);
   };

@@ -1338,6 +1338,7 @@ async function processDataset(
     forecast: forecastEngineResult,
     state_forecasts: stateForecasts,
     history_30d: historySeries.slice(-30),
+    history_all: historySeries,
     recent_7d_dates: recent7dDates,
     station_monthly_sales: monthlySalesRows,
     states_summary: statesSummary,
@@ -2106,7 +2107,7 @@ app.get('/api/email/status', requireAuth, requireRole(['ADMIN', 'EXECUTIVE']), (
   });
 });
 
-app.post('/api/email/config', requireAuth, requireRole(['ADMIN']), requireCsrf, (req: Request, res: Response) => {
+app.post('/api/email/config', requireAuth, requireRole(['ADMIN']), requireCsrf, async (req: Request, res: Response) => {
   const user: AuthenticatedUser = (req as any).authUser;
   try {
     const { senderEmail, recipientEmails, ccEmails, appPassword } = req.body || {};
@@ -2135,6 +2136,7 @@ app.post('/api/email/config', requireAuth, requireRole(['ADMIN']), requireCsrf, 
       ...(ccList !== undefined ? { ccEmails: ccList.join(', ') } : {}),
       appPassword: typeof appPassword === 'string' && appPassword.trim() ? appPassword.trim() : undefined,
     }, user.username);
+    await flushPendingSettingsWrites();
     recordAuditLog({
       userId: user.id,
       username: user.username,
@@ -3194,7 +3196,7 @@ app.get('/api/recommendations/config', requireAuth, (_req: Request, res: Respons
   res.json(getAiAdvisorConfigStatus());
 });
 
-app.post('/api/recommendations/config', requireAuth, requireRole(['ADMIN']), requireCsrf, (req: Request, res: Response) => {
+app.post('/api/recommendations/config', requireAuth, requireRole(['ADMIN']), requireCsrf, async (req: Request, res: Response) => {
   const user: AuthenticatedUser = (req as any).authUser;
   try {
     const {
@@ -3214,6 +3216,7 @@ app.post('/api/recommendations/config', requireAuth, requireRole(['ADMIN']), req
           ? Number(dailyCallLimit)
           : undefined,
     }, user.username);
+    await flushPendingSettingsWrites();
     recordAuditLog({
       userId: user.id,
       username: user.username,

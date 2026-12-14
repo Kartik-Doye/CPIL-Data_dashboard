@@ -13,7 +13,7 @@ import {
   Wallet,
   AlertCircle,
 } from 'lucide-react';
-import { ExecutiveTelemetry, StationRecord } from '../types';
+import { DailyHistoricalPoint, ExecutiveTelemetry, StationRecord } from '../types';
 import { TopPerformersTrendChart } from './TopPerformersTrendChart';
 import { SalesDropAlerts } from './SalesDropAlerts';
 import { CriticalBurnPredictionAlert } from './CriticalBurnPredictionAlert';
@@ -25,6 +25,7 @@ import productConfig from '../../../product-config.json';
 
 interface MasterDashboardProps {
   data: ExecutiveTelemetry;
+  history?: DailyHistoricalPoint[];
   filteredStations: StationRecord[];
   isCompact?: boolean;
   onSelectStation?: (station: StationRecord) => void;
@@ -33,6 +34,7 @@ interface MasterDashboardProps {
 
 export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   data,
+  history,
   filteredStations,
   isCompact = false,
   onSelectStation,
@@ -95,17 +97,16 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   const top5 = sortedActive.slice(0, 5);
   const bottom5 = sortedActive.slice(-5).reverse();
 
-  // 30d history for SVG chart (fixed minHistorySale bug!)
-  const history = data.history_30d || [];
-  const maxHistorySale = history.length > 0 ? Math.max(...history.map((h) => h.sale_qty)) : 0;
-  const minHistorySale = history.length > 0 ? Math.min(...history.map((h) => h.sale_qty)) : 0;
+  const historyPoints = history || data.history_30d || [];
+  const maxHistorySale = historyPoints.length > 0 ? Math.max(...historyPoints.map((h) => h.sale_qty)) : 0;
+  const minHistorySale = historyPoints.length > 0 ? Math.min(...historyPoints.map((h) => h.sale_qty)) : 0;
   const plotMin = minHistorySale > 0 ? minHistorySale * 0.9 : 0;
   const plotMax = maxHistorySale > plotMin ? maxHistorySale * 1.03 : plotMin + 1;
   const chartHeight = 130;
   const chartWidth = 600;
 
-  const coordList = history.map((h, i) => {
-    const x = history.length <= 1 ? chartWidth / 2 : (i / (history.length - 1)) * chartWidth;
+  const coordList = historyPoints.map((h, i) => {
+    const x = historyPoints.length <= 1 ? chartWidth / 2 : (i / (historyPoints.length - 1)) * chartWidth;
     const y = chartHeight - 12 - ((h.sale_qty - plotMin) / (plotMax - plotMin || 1)) * (chartHeight - 28);
     return { x, y, point: h };
   });
@@ -408,14 +409,14 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
         onNavigateToTab={onNavigateToTab}
       />
 
-      {/* Main Grid: 30-Day Network Sales Trend & Stockout Alerts */}
+      {/* Main Grid: Selected-Range Network Sales Trend & Stockout Alerts */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Left 2 Cols: 30-Day SVG Sales Trend */}
+        {/* Left 2 Cols: Database-backed SVG Sales Trend */}
         <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xs transition-colors">
           <div className="flex items-center justify-between mb-4">
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <span>30-Day Network Sales Trend</span>
+                <span>Network Sales Trend ({historyPoints.length} days)</span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
                   Daily Run-Rate
                 </span>
@@ -446,7 +447,7 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
               </>
             ) : (
               <span className="text-[11px] text-slate-400 font-sans">
-                Hover over the trend curve to inspect daily historical figures ({history.length} days loaded)
+                Hover over the trend curve to inspect daily historical figures ({historyPoints.length} days loaded)
               </span>
             )}
           </div>
@@ -496,11 +497,11 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
           {/* Key Trend Summary Stats */}
           <div className="grid grid-cols-3 gap-3 mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
             <div>
-              <span className="text-slate-500 dark:text-slate-400 block text-[11px]">30-Day Peak:</span>
+              <span className="text-slate-500 dark:text-slate-400 block text-[11px]">Selected-Range Peak:</span>
               <span className="font-mono font-bold text-slate-900 dark:text-white">{fmtQty(maxHistorySale)} L</span>
             </div>
             <div>
-              <span className="text-slate-500 dark:text-slate-400 block text-[11px]">30-Day Low:</span>
+              <span className="text-slate-500 dark:text-slate-400 block text-[11px]">Selected-Range Low:</span>
               <span className="font-mono font-bold text-slate-900 dark:text-white">{fmtQty(minHistorySale)} L</span>
             </div>
             <div>

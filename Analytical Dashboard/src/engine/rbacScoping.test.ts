@@ -6,8 +6,8 @@ import {
   scopeRecommendationsForUser,
   scopeTelemetryForUser,
 } from './rbacScoping.js';
+import { generateExecutiveRecommendations } from './recommendationAdvisor.js';
 import { buildExecutiveTelemetryFixture, buildStationRecord } from '../../tests/e2e/harness/telemetryFixtures.js';
-import type { ExecutiveRecommendationReport } from './recommendationAdvisor.js';
 
 function makeUser(overrides: Partial<AuthenticatedUser>): AuthenticatedUser {
   return {
@@ -39,6 +39,7 @@ test('rbacScoping: ADMIN keeps diagnostics, EXECUTIVE/STATE_HEAD/TM scope rows &
     database: 'sale_alds',
     user: 'bot_reader',
     active_source: 'PostgreSQL',
+    server_timestamp: new Date().toISOString(),
   };
 
   const adminTel = scopeTelemetryForUser(baseTel, makeUser({ role: 'ADMIN' }));
@@ -99,76 +100,34 @@ test('rbacScoping: LOGISTICS role redacts financial collection/margin fields com
   assert.equal(logTel.all_stations[0].net_cash_collection, 0);
 });
 
-test('rbacScoping: scopeRecommendationsForUser isolates cards by TM and LOGISTICS role', () => {
-  const report: ExecutiveRecommendationReport = {
-    generated_at: '2026-12-01T00:00:00Z',
-    data_date: '2026-12-01',
-    engine_used: 'deterministic_evidence',
-    model_used: null,
-    cache_hit: false,
-    warning: null,
-    executive_board_memo: 'Memo',
-    methodology: {
-      peer_grouping_rule: '',
-      potential_formula: '',
-      lost_sales_formula: '',
-      tank_cap_rule: '',
-      backtest_mape_pct: 5,
-      stations_with_benchmark: 2,
-      evidence_record_count: 2,
-      fresh_data_points: 2,
-    },
-    verification_audit: {
-      zero_assumption_enforced: true,
-      total_ai_cards_proposed: 0,
-      verified_ai_cards_accepted: 0,
-      rejected_unbacked_cards: 0,
-      rejection_reasons: [],
-      hindi_fallbacks_triggered: 0,
-    },
-    evidence_pack: {
-      data_date: '2026-12-01',
-      totals: {
-        stations_total: 2,
-        active_stations: 2,
-        zero_sale_stations: 0,
-        total_sale_litres: 3000,
-        total_collection_rs: 234000,
-        total_potential_upside_litres: 0,
-        total_potential_upside_rs: 0,
-        chronic_zero_lost_litres_per_day: 0,
-        chronic_zero_lost_rs_per_day: 0,
-        stockout_risk_count: 0,
-      },
-      methodology: {
-        peer_grouping_rule: '',
-        potential_formula: '',
-        lost_sales_formula: '',
-        tank_cap_rule: '',
-        backtest_mape_pct: 5,
-        stations_with_benchmark: 2,
-        evidence_record_count: 2,
-        fresh_data_points: 2,
-      },
-      evidence_ledger: [],
-      station_potentials: [],
-      tm_potentials: [],
-      state_potentials: [],
-      logistics_opportunities: [],
-    },
+test('rbacScoping: scopeRecommendationsForUser isolates cards by TM and LOGISTICS role', async () => {
+  const stations = [
+    buildStationRecord({ erp_code: 'TN01', state: 'TN', tm: 'Elango R', sale_qty: 0, closing_dip_in_ltr: 400, prior_active_burn_lpd: 1500 }),
+    buildStationRecord({ erp_code: 'MH01', state: 'MH', tm: 'Ravi Salvi', sale_qty: 800, closing_dip_in_ltr: 500, days_left: 0.5, smart_days_left: 0.5 }),
+  ];
+  const tel = buildExecutiveTelemetryFixture({ stations });
+  const baseReport = await generateExecutiveRecommendations(tel, {
+    overrideProvider: 'deterministic',
+    forceRefresh: true,
+    injectedHistory: null,
+  });
+
+  // Ensure deterministic synthetic recommendation cards across personas for exact scope assertion
+  const seededReport = {
+    ...baseReport,
     recommendations: [
-      { id: '1', persona: 'sales', priority: 'P1 - Immediate', scope_type: 'Station', target_entity: 'TN01', erp_code: 'TN01', state: 'TN', tm: 'Elango R', decision_title: 'TN', action_plan: 'a', reason_why: 'b', evidence_ids: [], expected_impact_summary: '', expected_upside_litres_range: [0, 0], expected_upside_rs_range: [0, 0], confidence: 'High', owner: 'Elango R', source: 'deterministic' },
-      { id: '2', persona: 'logistics', priority: 'P1 - Immediate', scope_type: 'Supply Chain', target_entity: 'MH01', erp_code: 'MH01', state: 'MH', tm: 'Ravi Salvi', decision_title: 'MH Refill', action_plan: 'a', reason_why: 'b', evidence_ids: [], expected_impact_summary: '', expected_upside_litres_range: [0, 0], expected_upside_rs_range: [0, 0], confidence: 'High', owner: 'Logistics', source: 'deterministic' },
+      { ...baseReport.recommendations[0], id: 'REC-TM-TN', persona: 'sales' as const, scope_type: 'Station' as const, erp_code: 'TN01', state: 'TN', tm: 'Elango R' },
+      { ...baseReport.recommendations[0], id: 'REC-LOG-MH', persona: 'logistics' as const, scope_type: 'Supply Chain' as const, erp_code: 'MH01', state: 'MH', tm: 'Ravi Salvi' },
     ],
-    state_potentials: [],
-    tm_potentials: [],
-    station_potentials: [],
-    logistics_opportunities: [],
   };
 
-  const tmScoped = scopeRecommendationsForUser(report, makeUser({ role: 'TM', assignedTm: 'Elango R' }));
-  assert.deepEqual(tmScoped.recommendations.map((r) => r.id), ['1']);
+  const tmUser = makeUser({ role: 'TM', assignedTm: 'Elango R' });
+  const tmScopedTel = scopeTelemetryForUser(tel, tmUser);
+  const tmScoped = scopeRecommendationsForUser(seededReport, tmUser, tmScopedTel);
+  assert.deepEqual(tmScoped.recommendations.map((r) => r.id), ['REC-TM-TN']);
 
-  const logScoped = scopeRecommendationsForUser(report, makeUser({ role: 'LOGISTICS', assignedStates: ['MH'] }));
-  assert.deepEqual(logScoped.recommendations.map((r) => r.id), ['2']);
+  const logUser = makeUser({ role: 'LOGISTICS', assignedStates: ['MH'] });
+  const logScopedTel = scopeTelemetryForUser(tel, logUser);
+  const logScoped = scopeRecommendationsForUser(seededReport, logUser, logScopedTel);
+  assert.deepEqual(logScoped.recommendations.map((r) => r.id), ['REC-LOG-MH']);
 });

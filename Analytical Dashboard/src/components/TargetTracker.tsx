@@ -30,7 +30,7 @@ const TARGET_MTIME_STORAGE_KEY = 'go-gas-tm-target-mtime';
 interface TargetTrackerProps {
   stations: StationRecord[];
   date?: string;
-  history30d?: DailyHistoricalPoint[];
+  history?: DailyHistoricalPoint[];
   tmTargetMeta?: ExecutiveTelemetry['tm_target_meta'];
   onRefreshTelemetry?: () => void;
 }
@@ -38,7 +38,7 @@ interface TargetTrackerProps {
 export const TargetTracker: React.FC<TargetTrackerProps> = ({
   stations,
   date = new Date().toISOString().slice(0, 10),
-  history30d = [],
+  history = [],
   tmTargetMeta,
   onRefreshTelemetry,
 }) => {
@@ -1118,16 +1118,16 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
             </div>
           </div>
 
-          {/* 30-Day Network Digital vs Cash Conversion Trend Chart */}
-          {history30d.some((h) => h.digital_pct !== undefined) && (
+          {/* Network Digital vs Cash Conversion Trend Chart */}
+          {history.some((h) => h.digital_pct !== undefined) && (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xs space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                    30-Day Network Cash-to-Digital Conversion Trajectory (Digital Payment % vs 50% Mission Goal)
+                    Network Cash-to-Digital Conversion ({history.length}-Day Trend)
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Tracks daily network Digital Payment % over the last {history30d.length} operating days against the 50% Money Security Mission line.
+                    Tracks daily network Digital Payment % over the selected {history.length}-day history range against the 50% Money Security Mission line.
                   </p>
                 </div>
                 <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-300">
@@ -1142,7 +1142,7 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
                 </div>
               </div>
               <div className="w-full overflow-x-auto">
-                <div className="min-w-[680px]">
+                <div className="min-w-170">
                   <svg viewBox="0 0 960 210" className="w-full h-auto select-none">
                     {[0, 25, 50, 75, 100].map((tick) => {
                       const y = 170 - (tick / 100) * 145;
@@ -1168,11 +1168,11 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
                     <line x1="58" y1="20" x2="58" y2="170" className="stroke-slate-300 dark:stroke-slate-700" strokeWidth="1.5" />
                     <line x1="58" y1="170" x2="940" y2="170" className="stroke-slate-300 dark:stroke-slate-700" strokeWidth="1.5" />
                     {(() => {
-                      const pts = history30d.map((h, i) => {
+                      const pts = history.map((h, i) => {
                         const x =
-                          history30d.length <= 1
+                          history.length <= 1
                             ? 500
-                            : 68 + (i / (history30d.length - 1)) * (930 - 68);
+                            : 68 + (i / (history.length - 1)) * (930 - 68);
                         const pct = Math.max(0, Math.min(100, h.digital_pct ?? 0));
                         const y = 170 - (pct / 100) * 145;
                         return { x, y, date: h.date, pct };
@@ -1277,7 +1277,7 @@ export const TargetTracker: React.FC<TargetTrackerProps> = ({
 
             {paymentGroups.length > 0 && (
               <div className="w-full overflow-x-auto">
-                <div className="min-w-[740px]">
+                <div className="min-w-185">
                   <svg viewBox="0 0 960 280" className="w-full h-auto select-none">
                     {/* Y-Axis & Horizontal Gridlines 0% to 100% */}
                     {[0, 25, 50, 75, 100].map((pctTick) => {

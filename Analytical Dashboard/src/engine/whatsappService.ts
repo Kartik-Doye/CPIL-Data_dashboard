@@ -887,6 +887,16 @@ function readExternalLiveOwnerPid(baseDataPath: string): number | null {
 function acquireAuthOwnerLock(baseDataPath: string): void {
   try {
     const target = getOwnerLockPath(baseDataPath);
+    if (fs.existsSync(target)) {
+      try {
+        const existing = JSON.parse(fs.readFileSync(target, 'utf-8')) as { pid?: number };
+        if (Number(existing?.pid) === process.pid) {
+          return;
+        }
+      } catch {
+        // Rewrite corrupted lock
+      }
+    }
     if (!fs.existsSync(baseDataPath)) {
       fs.mkdirSync(baseDataPath, { recursive: true });
     }

@@ -7,6 +7,7 @@ interface AIMLForecastProps {
   stateForecasts?: StateForecast[];
   rspElasticity?: import('../types').ExecutiveTelemetry['rsp_elasticity'];
   currentSale: number;
+  historyRange?: '30d' | 'all';
   onRefreshTelemetry?: () => void;
 }
 
@@ -15,6 +16,7 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
   stateForecasts = [],
   rspElasticity,
   currentSale,
+  historyRange = '30d',
   onRefreshTelemetry,
 }) => {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
@@ -86,9 +88,11 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
     (forecast.recent_forecast_outcomes || []).map((o) => [o.date, o])
   );
 
-  // Build 14-day history + 7-day forecast fan chart coordinates with full axes & gridlines
-  const histDates = (forecast.dates || []).slice(-14);
-  const histActuals = (forecast.historical_actuals || []).slice(-14);
+  const historyLimit = historyRange === 'all' ? undefined : 30;
+  const histDates = historyLimit ? (forecast.dates || []).slice(-historyLimit) : (forecast.dates || []);
+  const histActuals = historyLimit
+    ? (forecast.historical_actuals || []).slice(-historyLimit)
+    : (forecast.historical_actuals || []);
   const histAvg =
     histActuals.length > 0
       ? histActuals.reduce((sum, v) => sum + v, 0) / histActuals.length
@@ -203,6 +207,8 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
     ...(histActuals.length > 0 ? [`${getX(forecastStartIdx).toFixed(1)},${getY(anchorVal).toFixed(1)}`] : []),
   ];
   const confidencePolygon = [...upperPoints, ...lowerPointsReversed].join(' ');
+
+  const dateLabelStride = Math.max(1, Math.ceil(histDates.length / 14));
 
   // Unified timeline array for X-axis ticks, vertical gridlines, and hover inspection
   const shortDayName = (dateStr: string) => {
@@ -813,7 +819,7 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
             </span>
             <span className="flex items-center gap-1.5">
               <span className="w-3.5 h-0.5 border-b border-dashed border-slate-400 inline-block" />
-              <span>14d Avg ({compactLitres(histAvg)})</span>
+              <span>{histDates.length}d Avg ({compactLitres(histAvg)})</span>
             </span>
           </div>
         </div>
@@ -903,7 +909,7 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
 
         {/* Crisp Responsive SVG Chart with Y-Axis, X-Axis, Gridlines, Divider & Hover Crosshair */}
         <div className="w-full overflow-x-auto">
-          <div className="min-w-[680px]">
+          <div className="min-w-170">
             <svg
               className="w-full h-auto select-none"
               viewBox={`0 0 ${svgWidth} ${svgHeight}`}
@@ -983,6 +989,10 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
                 const isHovered = hoveredIdx === pt.idx;
                 const isWeekendPt = pt.dayShort === 'Sat' || pt.dayShort === 'Sun';
                 const colWidth = plotWidth / Math.max(totalFanPoints, 1);
+                const showDateLabel = isForecast
+                  || isBoundary
+                  || pt.idx === histActuals.length - 1
+                  || pt.idx % dateLabelStride === 0;
                 return (
                   <g key={`xtick-${pt.date}-${pt.idx}`}>
                     {/* Subtle Weekend (Sat/Sun Dip) vertical column highlight */}
@@ -996,60 +1006,68 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
                       />
                     )}
                     {/* Vertical gridline */}
-                    <line
-                      x1={pt.x}
-                      y1={padTop}
-                      x2={pt.x}
-                      y2={padTop + plotHeight}
-                      className={
-                        isHovered
-                          ? 'stroke-indigo-500/60 dark:stroke-indigo-400/60'
-                          : isWeekendPt
-                          ? 'stroke-amber-400/40 dark:stroke-amber-500/30'
-                          : 'stroke-slate-200/70 dark:stroke-slate-800/60'
-                      }
-                      strokeWidth={isHovered ? '1.5' : '1'}
-                      strokeDasharray="2 4"
-                    />
+                    {(showDateLabel || isHovered) && (
+                      <line
+                        x1={pt.x}
+                        y1={padTop}
+                        x2={pt.x}
+                        y2={padTop + plotHeight}
+                        className={
+                          isHovered
+                            ? 'stroke-indigo-500/60 dark:stroke-indigo-400/60'
+                            : isWeekendPt
+                            ? 'stroke-amber-400/40 dark:stroke-amber-500/30'
+                            : 'stroke-slate-200/70 dark:stroke-slate-800/60'
+                        }
+                        strokeWidth={isHovered ? '1.5' : '1'}
+                        strokeDasharray="2 4"
+                      />
+                    )}
                     {/* X-axis tick mark */}
-                    <line
-                      x1={pt.x}
-                      y1={padTop + plotHeight}
-                      x2={pt.x}
-                      y2={padTop + plotHeight + 5}
-                      className="stroke-slate-400 dark:stroke-slate-600"
-                      strokeWidth="1"
-                    />
+                    {showDateLabel && (
+                      <line
+                        x1={pt.x}
+                        y1={padTop + plotHeight}
+                        x2={pt.x}
+                        y2={padTop + plotHeight + 5}
+                        className="stroke-slate-400 dark:stroke-slate-600"
+                        strokeWidth="1"
+                      />
+                    )}
                     {/* Date label (MM-DD) */}
-                    <text
-                      x={pt.x}
-                      y={padTop + plotHeight + 18}
-                      textAnchor="middle"
-                      className={`text-[10px] font-mono ${
-                        isHovered
-                          ? 'fill-indigo-600 dark:fill-indigo-300 font-bold'
-                          : isBoundary
-                          ? 'fill-orange-600 dark:fill-orange-400 font-bold'
-                          : isForecast
-                          ? 'fill-indigo-600 dark:fill-indigo-400 font-semibold'
-                          : 'fill-slate-600 dark:fill-slate-400'
-                      }`}
-                    >
-                      {pt.date.slice(5)}
-                    </text>
+                    {showDateLabel && (
+                      <text
+                        x={pt.x}
+                        y={padTop + plotHeight + 18}
+                        textAnchor="middle"
+                        className={`text-[10px] font-mono ${
+                          isHovered
+                            ? 'fill-indigo-600 dark:fill-indigo-300 font-bold'
+                            : isBoundary
+                            ? 'fill-orange-600 dark:fill-orange-400 font-bold'
+                            : isForecast
+                            ? 'fill-indigo-600 dark:fill-indigo-400 font-semibold'
+                            : 'fill-slate-600 dark:fill-slate-400'
+                        }`}
+                      >
+                        {pt.date.slice(5)}
+                      </text>
+                    )}
                     {/* Weekday label (highlights Sat/Sun dip) */}
-                    <text
-                      x={pt.x}
-                      y={padTop + plotHeight + 31}
-                      textAnchor="middle"
-                      className={`text-[9px] font-mono ${
-                        isWeekendPt
-                          ? 'fill-amber-600 dark:fill-amber-400 font-bold'
-                          : 'fill-slate-400 dark:fill-slate-500'
-                      }`}
-                    >
-                      {isWeekendPt ? `${pt.dayShort}↓` : pt.dayShort}
-                    </text>
+                    {showDateLabel && (
+                      <text
+                        x={pt.x}
+                        y={padTop + plotHeight + 31}
+                        textAnchor="middle"
+                        className={`text-[9px] font-mono ${
+                          isWeekendPt
+                            ? 'fill-amber-600 dark:fill-amber-400 font-bold'
+                            : 'fill-slate-400 dark:fill-slate-500'
+                        }`}
+                      >
+                        {isWeekendPt ? `${pt.dayShort}↓` : pt.dayShort}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -1088,10 +1106,10 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
                 textAnchor="middle"
                 className="fill-slate-500 dark:fill-slate-400 text-[10px] font-semibold tracking-wider uppercase"
               >
-                Operating Date &amp; Day of Week (14-Day History → 7-Day Forward Horizon)
+                Operating Date &amp; Day of Week ({histDates.length}-Day History → 7-Day Forward Horizon)
               </text>
 
-              {/* 14-Day Historical Average Reference Line */}
+              {/* Selected-Range Historical Average Reference Line */}
               {histAvg > fanMin && histAvg < effectiveFanMax && (
                 <g>
                   <line
@@ -1116,7 +1134,7 @@ export const AIMLForecast: React.FC<AIMLForecastProps> = ({
                     y={getY(histAvg) - 5}
                     className="fill-slate-500 dark:fill-slate-400 text-[9px] font-mono font-semibold"
                   >
-                    14d Avg: {compactLitres(histAvg)}
+                    {histDates.length}d Avg: {compactLitres(histAvg)}
                   </text>
                 </g>
               )}

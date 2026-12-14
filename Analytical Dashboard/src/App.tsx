@@ -21,7 +21,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { UserManagementModal } from './components/UserManagementModal';
 import { FrontendAuthUser, onApiUnauthorized, setApiCsrfToken } from './lib/apiClient';
-import { ExecutiveTelemetry, StationRecord, DatabaseDiagnostics } from './types';
+import { ExecutiveTelemetry, StationRecord, DatabaseDiagnostics, DailyHistoricalPoint } from './types';
 import { getStatePeriodView, getTMPeriodView, getTypePeriodView } from './engine/analyticsViews';
 import { Loader2, Database, RefreshCw, AlertTriangle, Upload } from 'lucide-react';
 import productConfig from '../../product-config.json';
@@ -99,6 +99,8 @@ export function App() {
   const [isCompact, setIsCompact] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [selectedDate, setSelectedDate] = useState<string>(initialRoute.date);
+  const [chartHistoryRange, setChartHistoryRange] = useState<'30d' | 'all'>('30d');
+  const fetchDataRequestIdRef = useRef(0);
 
   useEffect(() => {
     const unsubscribe = onApiUnauthorized(() => {
@@ -173,7 +175,14 @@ export function App() {
   /**
    * Fetches /api/telemetry for the signed-in user role and selected operating date.
    */
-  const fetchData = async (forceRefresh = false, retryCount = 0, targetDate = selectedDate) => {
+  const fetchData = async (
+    forceRefresh = false,
+    retryCount = 0,
+    targetDate = selectedDate,
+    requestId?: number,
+  ) => {
+    const activeRequestId = requestId ?? ++fetchDataRequestIdRef.current;
+    if (activeRequestId !== fetchDataRequestIdRef.current) return;
     setLoading(true);
     setError(null);
     let shouldRetry = false;
@@ -191,10 +200,14 @@ export function App() {
         if (!res.ok) {
           throw new Error(json.error || `Server error (HTTP ${res.status})`);
         }
+        if (activeRequestId !== fetchDataRequestIdRef.current) return;
         if (json.db_diagnostics) {
           setDbDiagnostics(json.db_diagnostics);
         }
         setData(json);
+        if (targetDate && json.date !== targetDate) {
+          setSelectedDate(json.date);
+        }
 
         if (forceRefresh) {
           if (json.db_diagnostics?.connected && json.db_diagnostics.engine === 'external') {
@@ -215,7 +228,7 @@ export function App() {
       if (isStartupScreen && retryCount < productConfig.ui.startupMaxRetries) {
         shouldRetry = true;
         setTimeout(() => {
-          void fetchData(forceRefresh, retryCount + 1, targetDate);
+          void fetchData(forceRefresh, retryCount + 1, targetDate, activeRequestId);
         }, productConfig.ui.retryDelayMs);
         return;
       }
@@ -237,13 +250,14 @@ export function App() {
 
       throw new Error('Server returned an unexpected format. Please refresh in a few moments.');
     } catch (err: any) {
+      if (activeRequestId !== fetchDataRequestIdRef.current) return;
       if (
         retryCount < productConfig.ui.networkMaxRetries &&
         (err.name === 'TypeError' || err.message?.includes('fetch'))
       ) {
         shouldRetry = true;
         setTimeout(() => {
-          void fetchData(forceRefresh, retryCount + 1, targetDate);
+          void fetchData(forceRefresh, retryCount + 1, targetDate, activeRequestId);
         }, productConfig.ui.retryDelayMs);
         return;
       }
@@ -261,7 +275,7 @@ export function App() {
       setData(null);
       setError(err.message || 'Error connecting to server');
     } finally {
-      if (!shouldRetry) {
+      if (!shouldRetry && activeRequestId === fetchDataRequestIdRef.current) {
         setLoading(false);
       }
     }
@@ -290,12 +304,11 @@ export function App() {
       const next = readUrlRouteState();
       isApplyingPopStateRef.current = true;
       setActiveTab(next.tab);
-      setSelectedDate((prevDate) => {
-        if (next.date !== prevDate && authUser && !authUser.mustChangePassword) {
-          void fetchData(false, 0, next.date);
-        }
-        return next.date;
-      });
+      if (next.date !== selectedDate && authUser && !authUser.mustChangePassword) {
+        setData(null);
+        void fetchData(false, 0, next.date);
+      }
+      setSelectedDate(next.date);
       if (next.station) {
         const found = data?.all_stations?.find((s) => s.erp_code.trim().toUpperCase() === next.station);
         if (found) {
@@ -313,7 +326,7 @@ export function App() {
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [authUser, data?.all_stations]);
+  }, [authUser, data?.all_stations, selectedDate]);
 
   // Sync route state to URL query string (?tab=...&date=...&station=...)
   useEffect(() => {
@@ -382,6 +395,13 @@ export function App() {
       return true;
     });
   }, [data, filters]);
+
+  const chartHistory = useMemo<DailyHistoricalPoint[]>(
+    () => chartHistoryRange === 'all'
+      ? data?.history_all ?? data?.history_30d ?? []
+      : data?.history_30d ?? [],
+    [chartHistoryRange, data],
+  );
 
   const coordinators = useMemo(() => {
     if (!data?.all_stations) return [];
@@ -552,8 +572,11 @@ export function App() {
           coordinators={coordinators}
           availableDates={data.available_dates}
           selectedDate={selectedDate || data.date}
+          chartHistoryRange={chartHistoryRange}
+          onChangeChartHistoryRange={setChartHistoryRange}
           onChangeDate={(d) => {
             setSelectedDate(d);
+            setData(null);
             void fetchData(false, 0, d);
           }}
           totalMatches={filteredStations.length}
@@ -681,6 +704,7 @@ export function App() {
                   />
                   <MasterDashboard
                     data={data}
+                    history={chartHistory}
                     filteredStations={filteredStations}
                     isCompact={isCompact}
                     onSelectStation={setSelectedStationFor360}
@@ -708,6 +732,7 @@ export function App() {
             {activeTab === 'period_compare' && (
               <PeriodComparisonSuite
                 data={data}
+                history={chartHistory}
                 stations={filteredStations}
                 isCompact={isCompact}
                 onSelectStation={setSelectedStationFor360}
@@ -727,6 +752,7 @@ export function App() {
                 stateForecasts={data.state_forecasts || []}
                 rspElasticity={data.rsp_elasticity}
                 currentSale={data.total_sale_qty}
+                historyRange={chartHistoryRange}
                 onRefreshTelemetry={() => fetchData(true, 0, selectedDate)}
               />
             )}
@@ -808,7 +834,7 @@ export function App() {
               <TargetTracker
                 stations={filteredStations}
                 date={data.date}
-                history30d={data.history_30d}
+                history={chartHistory}
                 tmTargetMeta={data.tm_target_meta}
                 onRefreshTelemetry={() => fetchData(true, 0, selectedDate)}
               />

@@ -20,6 +20,8 @@ interface FilterBarProps {
   availableDates?: string[];
   selectedDate?: string;
   onChangeDate?: (date: string) => void;
+  chartHistoryRange?: '30d' | 'all';
+  onChangeChartHistoryRange?: (range: '30d' | 'all') => void;
   totalMatches: number;
   totalStations: number;
   isCompact: boolean;
@@ -36,6 +38,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   availableDates = [],
   selectedDate,
   onChangeDate,
+  chartHistoryRange = '30d',
+  onChangeChartHistoryRange,
   totalMatches,
   totalStations,
   isCompact,
@@ -91,6 +95,21 @@ export const FilterBar: React.FC<FilterBarProps> = ({
                 ))}
               </select>
             </div>
+          )}
+
+          {onChangeChartHistoryRange && (
+            <label className="inline-flex items-center gap-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-500 dark:text-slate-400">
+              <span>Chart history:</span>
+              <select
+                aria-label="Select chart history range"
+                value={chartHistoryRange}
+                onChange={(e) => onChangeChartHistoryRange(e.target.value as '30d' | 'all')}
+                className="bg-transparent text-slate-800 dark:text-slate-200 font-mono text-xs focus:outline-none cursor-pointer"
+              >
+                <option value="30d" className="bg-white dark:bg-slate-900">Last 30 days</option>
+                <option value="all" className="bg-white dark:bg-slate-900">All available</option>
+              </select>
+            </label>
           )}
 
           {/* State Dropdown */}

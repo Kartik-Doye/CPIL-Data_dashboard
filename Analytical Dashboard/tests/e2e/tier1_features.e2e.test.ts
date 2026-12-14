@@ -1688,6 +1688,11 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
       const telRes = await srv.request('/api/telemetry?refresh=true', { headers: authHdrs });
       assert.equal(telRes.status, 200);
       const tel = telRes.json();
+      assert.deepEqual(
+        tel.history_all.map((point: { date: string }) => point.date).reverse(),
+        tel.available_dates,
+        'all-history telemetry should contain every PostgreSQL operating date',
+      );
       assert.ok(tel.action_ledger, 'action_ledger missing from telemetry');
       assert.ok(tel.net_contribution, 'net_contribution missing from telemetry');
       assert.ok(tel.cash_risk, 'cash_risk missing from telemetry');

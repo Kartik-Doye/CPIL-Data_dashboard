@@ -92,6 +92,17 @@ function isMissingAuthSchemaError(err: unknown): boolean {
   );
 }
 
+function isAuthFallbackEligibleError(err: unknown): boolean {
+  if (isMissingAuthSchemaError(err)) return true;
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code || '');
+  const msg = String((err as { message?: unknown }).message || '');
+  return (
+    ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', '57P01', '28P01', '28000', '3D000'].includes(code) ||
+    /SASL|password must be a string|connect ECONNREFUSED|timeout expired|does not exist/i.test(msg)
+  );
+}
+
 /**
  * Hashes a plaintext password using `crypto.scryptSync` with a random 16-byte salt.
  */
@@ -227,7 +238,7 @@ export async function ensureBootstrapAdminUser(): Promise<{
     }
     return { seeded: true, dbAuthMigrated: true, username };
   } catch (err) {
-    if (isMissingAuthSchemaError(err) || !isLoaderConfigured()) {
+    if (isAuthFallbackEligibleError(err) || !isLoaderConfigured()) {
       dbAuthMigratedState = false;
       ensureFallbackBootstrapUser();
       if (wasGenerated && process.env.E2E_IPC_BRIDGE !== '1') {
@@ -416,7 +427,7 @@ async function lookupSessionByRawToken(
     });
     return { user: authUser, csrfToken: sess.csrf_token, sessionId };
   } catch (err) {
-    if (isMissingAuthSchemaError(err)) {
+    if (isAuthFallbackEligibleError(err)) {
       dbAuthMigratedState = false;
       const fb = fallbackSessions.get(sessionId);
       if (!fb || fb.expiresAtMs <= nowMs) return null;
@@ -583,7 +594,7 @@ export async function loginWithPassword(input: {
     });
     return { ok: true, rawToken, csrfToken, maxAgeSec, user: authUser };
   } catch (err) {
-    if (!isMissingAuthSchemaError(err)) {
+    if (!isAuthFallbackEligibleError(err)) {
       logWarn('auth_login_error', { error: err instanceof Error ? err.message : String(err) });
       return { ok: false, status: 500, error: 'Authentication service unavailable.' };
     }

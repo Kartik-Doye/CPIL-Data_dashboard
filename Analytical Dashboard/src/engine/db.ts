@@ -91,13 +91,23 @@ export function getPool(): pg.Pool | null {
   return pool;
 }
 
+let warnedDefaultLoaderPassword = false;
+
 export function isLoaderConfigured(): boolean {
-  return Boolean(DB_LOADER_PASSWORD && DB_LOADER_PASSWORD !== 'CHANGE_ME_LOADER');
+  return Boolean(DB_LOADER_PASSWORD && DB_LOADER_PASSWORD.trim().length > 0);
 }
 
 function getLoaderPool(): pg.Pool {
   if (!isLoaderConfigured()) {
-    throw new Error('BOT_LOADER_PASSWORD is not configured (or still set to placeholder CHANGE_ME_LOADER).');
+    throw new Error('BOT_LOADER_PASSWORD is not configured.');
+  }
+  if (
+    DB_LOADER_PASSWORD === 'CHANGE_ME_LOADER' &&
+    process.env.E2E_IPC_BRIDGE !== '1' &&
+    !warnedDefaultLoaderPassword
+  ) {
+    warnedDefaultLoaderPassword = true;
+    console.warn('[SECURITY] BOT_LOADER_PASSWORD is still set to CHANGE_ME_LOADER; rotate this database password before public deployment.');
   }
   if (!loaderPool) {
     loaderPool = new Pool({

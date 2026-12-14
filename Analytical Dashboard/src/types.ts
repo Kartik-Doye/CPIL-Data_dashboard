@@ -415,6 +415,7 @@ export interface ExecutiveTelemetry {
   forecast: ForecastResult;
   state_forecasts?: StateForecast[];
   history_30d: DailyHistoricalPoint[];
+  history_all?: DailyHistoricalPoint[];
   recent_7d_dates?: string[];
   station_monthly_sales?: StationMonthlySales[];
   states_summary: StateSummary[];

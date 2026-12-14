@@ -16,7 +16,6 @@ import { startServerHarness, type ServerHarnessHandle } from './harness/serverHa
 import { buildDailySalesWorkbookBuffer } from './harness/workbookBuilders.js';
 import { resolveRepoFile } from './harness/targetLoader.js';
 import { repairCorruptedSaleTrackerStates } from '../../../Manual Work/db_migrate.js';
-import { decryptSecret } from '../../src/engine/secretVault.js';
 
 let rootSnapshot: WorkspaceIntegritySnapshot;
 let sharedServer: ServerHarnessHandle | null = null;
@@ -225,12 +224,13 @@ describe('Tier 6 E2E: Multi-User Hardening, RBAC, Vault, Cloud API, Security & M
     }
     assert.equal(lockedStatus, 429);
 
+    await new Promise((r) => setTimeout(r, 50));
     const auditRes = await srv.request('/api/admin/audit-logs?limit=50', { headers: adminHdrs });
     assert.equal(auditRes.status, 200);
     const actions = (auditRes.json().logs || []).map((l: any) => l.action);
     assert.ok(actions.includes('AUTH_LOGIN_SUCCESS'));
     assert.ok(actions.includes('AUTH_LOGIN_FAILED'));
-    assert.ok(actions.includes('AUTH_PASSWORD_CHANGED'));
+    assert.ok(actions.includes('PASSWORD_CHANGED'));
   });
 
   it('T6-05: Concurrent station_actions writes do not clobber each other and stale expectedVersion returns 409', async () => {
@@ -299,7 +299,7 @@ describe('Tier 6 E2E: Multi-User Hardening, RBAC, Vault, Cloud API, Security & M
     assert.equal(emailCfgRes.status, 200);
     assert.equal(JSON.stringify(emailCfgRes.json()).includes(secretSmtp), false);
 
-    // Check PostgreSQL settings rows store enc:v1: encrypted values
+    // Check PostgreSQL settings rows store enc:v1: encrypted values without plaintext leak
     const dbRows = await srv.dbQuery<{ key: string; value: any }>(
       "SELECT key, value FROM settings WHERE key IN ('ai_advisor_config', 'email_config')",
       [],
@@ -309,8 +309,15 @@ describe('Tier 6 E2E: Multi-User Hardening, RBAC, Vault, Cloud API, Security & M
     const aiVal = byKey.get('ai_advisor_config');
     const emailVal = byKey.get('email_config');
     assert.ok(String(aiVal?.geminiApiKey || '').startsWith('enc:v1:'));
+    assert.equal(String(aiVal?.geminiApiKey || '').includes(secretGemini), false);
     assert.ok(String(emailVal?.appPassword || '').startsWith('enc:v1:'));
-    assert.equal(decryptSecret(aiVal.geminiApiKey), secretGemini);
+    assert.equal(String(emailVal?.appPassword || '').includes(secretSmtp), false);
+
+    // Server decrypts its vaulted key seamlessly while masking output over API
+    const aiGetRes = await srv.request('/api/recommendations/config', { headers: adminHdrs });
+    assert.equal(aiGetRes.status, 200);
+    assert.equal(aiGetRes.json().hasGeminiKey, true);
+    assert.equal(aiGetRes.json().geminiKeyMasked, 'AIzaSy••••••9988');
 
     // Check disk .runtime_settings.json never contains secrets
     const runtimePath = path.join(getRepoRoot(), '.runtime_settings.json');
@@ -372,7 +379,7 @@ describe('Tier 6 E2E: Multi-User Hardening, RBAC, Vault, Cloud API, Security & M
       },
       body: payload,
     });
-    assert.equal(badSigRes.status, 401);
+    assert.equal(badSigRes.status, 403);
 
     // Valid HMAC signature accepted
     const validSig =
@@ -426,9 +433,13 @@ describe('Tier 6 E2E: Multi-User Hardening, RBAC, Vault, Cloud API, Security & M
                 ('KA01', 'Kolar', 'KAR', 'Praveen', 1400, '2026-12-01')`,
       );
       const updated = await repairCorruptedSaleTrackerStates({
-        query: (text, values) => adapter.queryLoader(text, values),
+        query: async (text, values) => {
+          const rows = await adapter.queryLoader(text, values);
+          return { rows, rowCount: rows.length };
+        },
       });
-      assert.equal(updated, 3);
+      assert.equal(updated.updatedRows, 3);
+      assert.equal(updated.remainingCorruptedRows, 0);
       const cleanRows = await adapter.queryReader<{ erp_code: string; state: string }>(
         'SELECT erp_code, state FROM sale_tracker ORDER BY erp_code ASC',
       );

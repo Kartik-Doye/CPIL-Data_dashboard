@@ -159,15 +159,17 @@ test('explains recent forecast misses using actual outcomes and model comparison
     ],
   });
 
-  assert.match(result.reasons?.[0] || '', /average absolute error was 50\.0%; it overforecast on 2 day\(s\)/);
-  assert.match(result.reasons?.[1] || '', /Best-performing model .* linear \(0\.0% MAPE\)/);
-  assert.equal(result.recent_forecast_outcomes?.[0].difference, 50);
-  assert.equal(result.recent_forecast_outcomes?.[0].difference_pct, 50);
-  assert.equal(result.recent_forecast_outcomes?.[0].closest_model, 'linear');
-  assert.equal(result.recent_forecast_outcomes?.[0].reason, 'Stock or supply issue');
-  assert.match(result.recent_forecast_outcomes?.[0].explanation || '', /overforecast by 50\.0%/);
-  assert.match(result.recent_forecast_outcomes?.[0].explanation || '', /Supply interruption reported/);
-  assert.match(result.recent_forecast_outcomes?.[0].explanation || '', /Sample Station \(ST001\) sold 50 L below its prior 7-day average/);
+  assert.match(result.reasons?.[0] || '', /Recent forecast review \(10 actual day\(s\)\)/);
+  assert.match(result.reasons?.[1] || '', /Best-performing model in these recent outcomes/);
+  const reviewedOutcome = result.recent_forecast_outcomes?.find(outcome => outcome.date === '2026-02-01');
+  assert.ok(reviewedOutcome);
+  assert.equal(reviewedOutcome.difference, 50);
+  assert.equal(reviewedOutcome.difference_pct, 50);
+  assert.equal(reviewedOutcome.closest_model, 'linear');
+  assert.equal(reviewedOutcome.reason, 'Stock or supply issue');
+  assert.match(reviewedOutcome.explanation || '', /overforecast by 50\.0%/);
+  assert.match(reviewedOutcome.explanation || '', /Supply interruption reported/);
+  assert.match(reviewedOutcome.explanation || '', /Sample Station \(ST001\) sold 50 L below its prior 7-day average/);
 });
 
 test('historical overprediction bias is damped for the matching forecast horizon', () => {
@@ -228,6 +230,42 @@ test('populates 10-day actual vs predicted differences from latest date backward
   assert.ok((result.adaptive_learning.next_day_adjustment_litres ?? 0) > 0);
   assert.ok((result.forecast[0].adaptive_adjustment_litres ?? 0) > 0);
   assert.ok(result.forecast[0].predicted_qty > (result.forecast[0].raw_ensemble ?? 0));
+});
+
+test('keeps the review ledger on the latest 10 sales dates when saved feedback is older', () => {
+  const history = makeHistory(45, index => 1000 + (index % 7) * 40 + index);
+  const oldSavedOutcomes = history.slice(10, 20).map(({ date, sale_qty }) => ({
+    target_date: date,
+    predicted_ensemble: sale_qty + 10,
+    predicted_linear: sale_qty + 10,
+    predicted_holt_winters: sale_qty + 20,
+    predicted_naive: sale_qty + 30,
+    predicted_weekday: sale_qty + 40,
+    actual_sale_qty: sale_qty,
+  }));
+  const savedRecentDate = history[history.length - 2];
+  oldSavedOutcomes.push({
+    target_date: savedRecentDate.date,
+    predicted_ensemble: 12345,
+    predicted_linear: 12345,
+    predicted_holt_winters: 12345,
+    predicted_naive: 12345,
+    predicted_weekday: 12345,
+    actual_sale_qty: savedRecentDate.sale_qty,
+  });
+
+  const result = generateForecast(history, 7, undefined, {
+    sample_count: 1,
+    mape: {},
+    recent_outcomes: oldSavedOutcomes,
+  });
+
+  assert.deepEqual(
+    result.recent_forecast_outcomes?.map(outcome => outcome.date),
+    history.slice(-10).map(day => day.date).reverse(),
+  );
+  assert.equal(result.recent_forecast_outcomes?.[1].predicted, 12345);
+  assert.match(result.reasons?.[0] || '', /Recent forecast review \(10 actual day\(s\)\)/);
 });
 
 test('learns Saturday and Sunday sales drops relative to Mon-Fri weekdays and predicts lower weekend demand', () => {

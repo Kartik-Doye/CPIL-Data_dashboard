@@ -15,8 +15,17 @@ const MANUAL_WORK_DIR = path.join(PROJECT_ROOT, 'Manual Work');
 
 function loadEnvFile(filePath: string) {
   if (!fs.existsSync(filePath)) return;
-  const entries = dotenv.parse(fs.readFileSync(filePath));
-  for (const [key, value] of Object.entries(entries)) {
+  const content = fs.readFileSync(filePath, 'utf8');
+  const merged: Record<string, string> = {};
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parsed = dotenv.parse(line);
+    for (const [key, value] of Object.entries(parsed)) {
+      if (value.trim() || !(key in merged)) merged[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(merged)) {
     if (!process.env[key]?.trim() && value.trim()) process.env[key] = value;
   }
 }

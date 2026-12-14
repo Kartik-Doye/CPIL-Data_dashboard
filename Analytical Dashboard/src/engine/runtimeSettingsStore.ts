@@ -105,26 +105,25 @@ export function setSettingFireAndForget(key: string, value: any, updatedBy = 'sy
   const diskValue = scrubForDisk(key, value);
   const dbValue = encryptSecretsForDb(key, value);
 
-  const p = (async () => {
-    await updateJsonFile<Record<string, any>>(
+  const p = Promise.all([
+    updateJsonFile<Record<string, any>>(
       RUNTIME_SETTINGS_PATH,
       (curr) => ({ ...curr, [key]: diskValue }),
       {},
-    ).catch(() => undefined);
-
-    if (isLoaderConfigured()) {
-      await queryLoader(
-        `INSERT INTO settings (key, value, version, updated_by, updated_at)
-         VALUES ($1, $2::jsonb, 1, $3, NOW())
-         ON CONFLICT (key) DO UPDATE SET
-           value = EXCLUDED.value,
-           version = settings.version + 1,
-           updated_by = EXCLUDED.updated_by,
-           updated_at = NOW()`,
-        [key, JSON.stringify(dbValue), updatedBy],
-      ).catch(() => undefined);
-    }
-  })();
+    ).catch(() => undefined),
+    isLoaderConfigured()
+      ? queryLoader(
+          `INSERT INTO settings (key, value, version, updated_by, updated_at)
+           VALUES ($1, $2::jsonb, 1, $3, NOW())
+           ON CONFLICT (key) DO UPDATE SET
+             value = EXCLUDED.value,
+             version = settings.version + 1,
+             updated_by = EXCLUDED.updated_by,
+             updated_at = NOW()`,
+          [key, JSON.stringify(dbValue), updatedBy],
+        ).catch(() => undefined)
+      : Promise.resolve(),
+  ]);
   pendingPersistOps.add(p);
   void p.finally(() => pendingPersistOps.delete(p));
 }
