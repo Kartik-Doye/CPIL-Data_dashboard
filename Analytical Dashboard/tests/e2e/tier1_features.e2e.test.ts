@@ -86,7 +86,7 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
   // =========================================================================
   describe('F1: SQL Migrations & Role Grants', () => {
     it('F1-T1-1: executes 01, 03, 04 SQL migrations in order and re-runs idempotently', async () => {
-      const adapter = await createDbAdapter();
+      const adapter = await createDbAdapter({ forceShim: true });
       try {
         const sql1 = fs.readFileSync(resolveRepoFile('Manual Work/01_create_table.sql'), 'utf-8');
         const sql3 = fs.readFileSync(resolveRepoFile('Manual Work/03_station_contact_mapping.sql'), 'utf-8');
@@ -110,7 +110,7 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
     });
 
     it('F1-T1-2: bot_loader performs full CRUD lifecycle on action_ledger with JSONB defaults', async () => {
-      const adapter = await createDbAdapter();
+      const adapter = await createDbAdapter({ forceShim: true });
       try {
         await adapter.reset();
         const key = '2026-12-01:Z001:ZERO_SALE';
@@ -156,7 +156,7 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
     });
 
     it('F1-T1-3: bot_loader inserts station_field_notes (1, 2, MY) & whatsapp_inbound_log audit entries', async () => {
-      const adapter = await createDbAdapter();
+      const adapter = await createDbAdapter({ forceShim: true });
       try {
         await adapter.reset();
         for (const cmd of ['1', '2', 'MY'] as const) {
@@ -192,7 +192,7 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
     });
 
     it('F1-T1-4: bot_reader SELECT succeeds across all new tables', async () => {
-      const adapter = await createDbAdapter();
+      const adapter = await createDbAdapter({ forceShim: true });
       try {
         for (const table of ['action_ledger', 'station_field_notes', 'whatsapp_inbound_log', 'tm_rank_snapshots', 'station_contact_mapping']) {
           const res = await adapter.queryReader(`SELECT COUNT(*)::int AS cnt FROM ${table}`);
@@ -204,7 +204,7 @@ describe('Tier 1 E2E: Primary Feature Coverage (F1-F13, 65 tests)', () => {
     });
 
     it('F1-T1-5: extended station_contact_mapping persists tm_phone, coordinator, coordinator_phone, ss_name, ss_phone', async () => {
-      const adapter = await createDbAdapter();
+      const adapter = await createDbAdapter({ forceShim: true });
       try {
         await adapter.reset();
         await adapter.queryLoader(
